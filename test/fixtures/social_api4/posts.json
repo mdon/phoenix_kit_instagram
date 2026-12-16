@@ -1,0 +1,47 @@
+{
+  "data": {
+    "count": 4,
+    "items": [
+      {
+        "product_type": "feed",
+        "media_format": "image",
+        "id": "3500000000000000001_111",
+        "code": "PHOTO01",
+        "taken_at": 1765800000,
+        "caption": {"text": "A photo caption"},
+        "thumbnail_url": "https://scontent.example.cdninstagram.com/v/photo1_n.jpg",
+        "original_width": 1080,
+        "original_height": 1350,
+        "accessibility_caption": "Photo by Example, a person by a window."
+      },
+      {
+        "product_type": "clips",
+        "media_format": "video",
+        "id": "3500000000000000002_111",
+        "code": "REEL01",
+        "taken_at": 1765700000,
+        "caption": null,
+        "thumbnail_url": "https://scontent.example.cdninstagram.com/v/reel1_n.jpg",
+        "video_url": "https://scontent.example.cdninstagram.com/o1/v/reel1.mp4",
+        "original_width": 720,
+        "original_height": 1280
+      },
+      {
+        "product_type": "carousel_container",
+        "media_format": "album",
+        "id": "3500000000000000003_111",
+        "code": "CARO01",
+        "taken_at": "1765600000",
+        "caption": {"text": "Three frames"},
+        "carousel_media_count": 3,
+        "carousel_media": [
+          {"id": "3500000000000000004_111", "thumbnail_url": "https://scontent.example.cdninstagram.com/v/c1_n.jpg", "accessibility_caption": "Frame one", "caption": null, "original_width": 1080, "original_height": 1080},
+          {"id": "3500000000000000005_111", "is_video": true, "thumbnail_url": "https://scontent.example.cdninstagram.com/v/c2_n.jpg", "video_url": "https://scontent.example.cdninstagram.com/o1/v/c2.mp4", "original_width": 1080, "original_height": 1920, "caption": {"text": "Its own caption"}},
+          {"id": "3500000000000000006_111", "thumbnail_url": "https://scontent.example.cdninstagram.com/v/c3_n.jpg"}
+        ]
+      },
+      {"product_type": "story", "id": "ignored"}
+    ]
+  },
+  "pagination_token": "NEXT-PAGE-TOKEN"
+}

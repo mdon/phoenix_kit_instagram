@@ -1,0 +1,328 @@
+defmodule PhoenixKitInstagram.Web.AccountsLive do
+  @moduledoc "The followed accounts: search, status filter, add, fetch a post, per-row actions."
+  use PhoenixKitWeb, :live_view
+
+  import PhoenixKitInstagram.Web.Helpers
+
+  alias PhoenixKitInstagram.{Accounts, Crawler, Events}
+  alias PhoenixKitInstagram.Schemas.Account
+  alias PhoenixKitInstagram.Workers.Visit
+
+  @impl true
+  def mount(_params, _session, socket) do
+    if connected?(socket), do: Events.subscribe()
+
+    {:ok,
+     assign(socket,
+       page_title: "Accounts",
+       adding: false,
+       add_error: nil,
+       fetching_post: false,
+       post_busy: false,
+       post_error: nil
+     )}
+  end
+
+  @impl true
+  def handle_params(params, _url, socket) do
+    params = Map.take(params, ~w(q status page))
+    {:noreply, socket |> assign(params: params) |> load()}
+  end
+
+  defp load(socket) do
+    result = Accounts.list(socket.assigns.params)
+
+    assign(socket,
+      result: result,
+      counts: Accounts.counts(),
+      owners: PhoenixKitInstagram.Config.owner_labels(Enum.map(result.entries, & &1.owner_ref))
+    )
+  end
+
+  @impl true
+  def handle_event("filter", params, socket) do
+    clean =
+      params
+      |> Map.take(~w(q status))
+      |> Enum.reject(fn {_, v} -> v in [nil, ""] end)
+      |> Map.new()
+
+    {:noreply, push_patch(socket, to: accounts_path(clean))}
+  end
+
+  def handle_event("open_add", _, socket),
+    do: {:noreply, assign(socket, adding: manage?(socket), add_error: nil)}
+
+  def handle_event("close_add", _, socket), do: {:noreply, assign(socket, adding: false)}
+
+  def handle_event("add", %{"username" => username}, socket) do
+    with true <- manage?(socket),
+         {:ok, account} <- Accounts.track(username, actor_uuid: PhoenixKitWeb.Actor.uuid(socket)) do
+      {:noreply,
+       socket
+       |> assign(adding: false)
+       |> put_flash(
+         :info,
+         "Following @#{account.username}. It is visited at the next scheduler run."
+       )
+       |> load()}
+    else
+      false ->
+        {:noreply, socket}
+
+      {:error, %Ecto.Changeset{} = cs} ->
+        {:noreply, assign(socket, add_error: changeset_error(cs))}
+    end
+  end
+
+  def handle_event("open_fetch_post", _, socket),
+    do: {:noreply, assign(socket, fetching_post: manage?(socket), post_error: nil)}
+
+  def handle_event("close_fetch_post", _, socket),
+    do: {:noreply, assign(socket, fetching_post: false, post_busy: false)}
+
+  def handle_event("fetch_post", %{"url" => url}, socket) do
+    if manage?(socket) and String.trim(url) != "" do
+      {:noreply,
+       socket
+       |> assign(post_busy: true, post_error: nil)
+       |> start_async(:fetch_post, fn -> Crawler.fetch_post(url) end)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("fetch_now", %{"uuid" => uuid}, socket) do
+    with true <- manage?(socket),
+         %Account{} = account <- Accounts.get(uuid),
+         {:ok, _} <- Accounts.make_due(account),
+         {:ok, _job} <- uuid |> Visit.new_for() |> Oban.insert() do
+      {:noreply, put_flash(socket, :info, "@#{account.username} is queued for a visit.")}
+    else
+      _ -> {:noreply, put_flash(socket, :error, "Could not queue it.")}
+    end
+  end
+
+  def handle_event("pause", %{"uuid" => uuid}, socket),
+    do: change(socket, uuid, &Accounts.pause/2, "paused")
+
+  def handle_event("resume", %{"uuid" => uuid}, socket),
+    do: change(socket, uuid, &Accounts.resume/2, "resumed")
+
+  def handle_event("remove", %{"uuid" => uuid}, socket) do
+    with true <- manage?(socket),
+         %Account{} = account <- Accounts.get(uuid),
+         {:ok, _} <- Accounts.untrack(account, actor_uuid: PhoenixKitWeb.Actor.uuid(socket)) do
+      {:noreply,
+       socket |> put_flash(:info, "Removed @#{account.username} and its media.") |> load()}
+    else
+      _ -> {:noreply, put_flash(socket, :error, "Could not remove it.")}
+    end
+  end
+
+  defp change(socket, uuid, fun, word) do
+    with true <- manage?(socket),
+         %Account{} = account <- Accounts.get(uuid),
+         {:ok, _} <- fun.(account, PhoenixKitWeb.Actor.uuid(socket)) do
+      {:noreply, socket |> put_flash(:info, "@#{account.username} #{word}.") |> load()}
+    else
+      _ -> {:noreply, put_flash(socket, :error, "Could not change it.")}
+    end
+  end
+
+  @impl true
+  def handle_async(:fetch_post, {:ok, {:ok, account, uuids}}, socket) do
+    {:noreply,
+     socket
+     |> assign(fetching_post: false, post_busy: false)
+     |> put_flash(:info, "Fetched: #{length(uuids)} new file(s) for @#{account.username}.")
+     |> load()}
+  end
+
+  def handle_async(:fetch_post, {:ok, {:error, reason}}, socket),
+    do: {:noreply, assign(socket, post_busy: false, post_error: error_text(reason))}
+
+  def handle_async(:fetch_post, {:exit, reason}, socket),
+    do: {:noreply, assign(socket, post_busy: false, post_error: error_text(reason))}
+
+  @impl true
+  def handle_info({:instagram_account_changed, _}, socket), do: {:noreply, load(socket)}
+  def handle_info({:instagram_new_media, _}, socket), do: {:noreply, socket}
+  def handle_info(_, socket), do: {:noreply, socket}
+
+  defp changeset_error(cs) do
+    Enum.map_join(cs.errors, "; ", fn {field, {msg, _}} -> "#{field} #{msg}" end)
+  end
+
+  @impl true
+  def render(assigns) do
+    assigns = assign(assigns, manage: manage?(assigns))
+
+    ~H"""
+    <div class="container mx-auto px-4 py-6 space-y-4">
+      <div class="flex flex-wrap items-center gap-2">
+        <form id="instagram-filter" phx-change="filter" phx-submit="filter" class="flex flex-wrap items-center gap-2 flex-1">
+          <label class="input input-sm w-64">
+            <.icon name="hero-magnifying-glass" class="w-4 h-4 opacity-50" />
+            <input
+              type="search"
+              name="q"
+              value={@params["q"]}
+              placeholder="Search username, name or owner"
+              phx-debounce="300"
+            />
+          </label>
+          <select name="status" class="select select-sm w-auto">
+            <option value="" selected={@params["status"] in [nil, ""]}>All ({Enum.sum(Map.values(@counts))})</option>
+            <option :for={s <- Account.statuses()} value={s} selected={@params["status"] == s}>
+              {status_label(s)} ({Map.get(@counts, s, 0)})
+            </option>
+          </select>
+        </form>
+        <button :if={@manage} type="button" phx-click="open_fetch_post" class="btn btn-ghost btn-sm">
+          Fetch a post
+        </button>
+        <button :if={@manage} type="button" phx-click="open_add" class="btn btn-primary btn-sm">
+          Add account
+        </button>
+      </div>
+
+      <.table_default id="instagram-accounts" size="sm" fit>
+        <.table_default_header>
+          <.table_default_row>
+            <.table_default_header_cell lead>Account</.table_default_header_cell>
+            <.table_default_header_cell priority={4}>Owner</.table_default_header_cell>
+            <.table_default_header_cell priority={2}>Media</.table_default_header_cell>
+            <.table_default_header_cell priority={3}>Last visit</.table_default_header_cell>
+            <.table_default_header_cell priority={5}>Next</.table_default_header_cell>
+            <.table_default_header_cell priority={1}>Status</.table_default_header_cell>
+            <.table_default_header_cell />
+          </.table_default_row>
+        </.table_default_header>
+        <.table_default_body>
+          <.table_default_row :for={a <- @result.entries}>
+            <.table_default_cell lead>
+              <.link navigate={account_path(a)} class="link link-hover font-medium block truncate">
+                @{a.username}
+              </.link>
+              <span :if={a.full_name} class="block text-xs text-base-content/60 truncate">{a.full_name}</span>
+            </.table_default_cell>
+            <.table_default_cell class="text-sm"><.owner ref={a.owner_ref} owners={@owners} /></.table_default_cell>
+            <.table_default_cell>{a.media_count}</.table_default_cell>
+            <.table_default_cell>{relative(a.last_checked_at)}</.table_default_cell>
+            <.table_default_cell>{if a.status == "paused", do: "—", else: relative(a.next_check_at)}</.table_default_cell>
+            <.table_default_cell>
+              <.ig_status_badge status={a.status} />
+              <span :if={a.failure_count > 0} class="text-xs text-error ml-1" title={a.last_error}>
+                ×{a.failure_count}
+              </span>
+              <span :if={a.is_private} class="badge badge-sm badge-ghost ml-1">private</span>
+            </.table_default_cell>
+            <.table_default_cell class="text-right">
+              <.table_row_menu id={"row-menu-#{a.uuid}"}>
+                <.table_row_menu_link navigate={account_path(a)} icon="hero-eye" label="Open" />
+                <%= if @manage do %>
+                  <.table_row_menu_button
+                    icon="hero-arrow-path"
+                    label="Fetch now"
+                    phx-click="fetch_now"
+                    phx-value-uuid={a.uuid}
+                  />
+                  <.table_row_menu_button
+                    :if={a.status != "paused"}
+                    icon="hero-pause"
+                    label="Pause"
+                    phx-click="pause"
+                    phx-value-uuid={a.uuid}
+                  />
+                  <.table_row_menu_button
+                    :if={a.status != "active"}
+                    icon="hero-play"
+                    label="Resume"
+                    phx-click="resume"
+                    phx-value-uuid={a.uuid}
+                  />
+                  <.table_row_menu_divider />
+                  <.table_row_menu_button
+                    icon="hero-trash"
+                    label="Remove"
+                    variant="error"
+                    confirm={"Stop following @#{a.username} and delete its #{a.media_count} stored files? This cannot be undone."}
+                    phx-click="remove"
+                    phx-value-uuid={a.uuid}
+                  />
+                <% end %>
+              </.table_row_menu>
+            </.table_default_cell>
+          </.table_default_row>
+          <.table_default_row :if={@result.entries == []}>
+            <.table_default_cell colspan={7} class="text-center text-base-content/60 py-8">
+              No accounts{if @params != %{}, do: " match", else: " yet"}.
+            </.table_default_cell>
+          </.table_default_row>
+        </.table_default_body>
+      </.table_default>
+
+      <div :if={@result.pages > 1} class="flex items-center justify-between text-sm">
+        <span class="text-base-content/60">{@result.total} accounts</span>
+        <div class="join">
+          <.link
+            :for={p <- 1..@result.pages}
+            patch={accounts_path(Map.put(@params, "page", p))}
+            class={["join-item btn btn-sm", p == @result.page && "btn-active"]}
+          >
+            {p}
+          </.link>
+        </div>
+      </div>
+
+      <div :if={@adding} class="modal modal-open" phx-window-keydown="close_add" phx-key="Escape">
+        <div class="modal-box max-w-md">
+          <h3 class="font-semibold text-lg mb-3">Add an account</h3>
+          <form id="instagram-add" phx-submit="add" class="space-y-3">
+            <.input
+              name="username"
+              id="instagram-add-username"
+              value=""
+              label="Instagram username or profile URL"
+              placeholder="@name"
+            />
+            <p :if={@add_error} class="text-sm text-error">{@add_error}</p>
+            <div class="modal-action">
+              <button type="button" phx-click="close_add" class="btn btn-ghost">Cancel</button>
+              <button type="submit" class="btn btn-primary">Add</button>
+            </div>
+          </form>
+        </div>
+        <div class="modal-backdrop" phx-click="close_add"></div>
+      </div>
+
+      <div :if={@fetching_post} class="modal modal-open" phx-window-keydown="close_fetch_post" phx-key="Escape">
+        <div class="modal-box max-w-md">
+          <h3 class="font-semibold text-lg mb-1">Fetch a post</h3>
+          <p class="text-sm text-base-content/60 mb-3">
+            A post or reel of an account that is followed. Its photos and videos are stored now.
+          </p>
+          <form id="instagram-fetch-post" phx-submit="fetch_post" class="space-y-3">
+            <.input
+              name="url"
+              id="instagram-fetch-post-url"
+              value=""
+              label="Post URL"
+              placeholder="https://www.instagram.com/p/…"
+            />
+            <p :if={@post_error} class="text-sm text-error">{@post_error}</p>
+            <div class="modal-action">
+              <button type="button" phx-click="close_fetch_post" class="btn btn-ghost">Cancel</button>
+              <button type="submit" class="btn btn-primary" disabled={@post_busy}>
+                <span :if={@post_busy} class="loading loading-spinner loading-xs"></span> Fetch
+              </button>
+            </div>
+          </form>
+        </div>
+        <div class="modal-backdrop" phx-click="close_fetch_post"></div>
+      </div>
+    </div>
+    """
+  end
+end

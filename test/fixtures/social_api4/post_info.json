@@ -1,0 +1,5 @@
+{"data": {"media_format": "image", "product_type": "feed", "id": "3500000000000000001_111", "code": "PHOTO01",
+  "taken_at": 1765800000, "caption": {"text": "A photo caption"},
+  "thumbnail_url": "https://scontent.example.cdninstagram.com/v/photo1_n.jpg",
+  "user": {"id": "111", "username": "example.artist", "full_name": "Example Artist", "is_private": false,
+           "profile_pic_url": "https://scontent.example.cdninstagram.com/v/pic_s.jpg"}}}

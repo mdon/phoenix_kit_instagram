@@ -1,0 +1,76 @@
+defmodule PhoenixKitInstagram.Schemas.Account do
+  @moduledoc "An Instagram account the module follows."
+  use Ecto.Schema
+  use PhoenixKit.SchemaPrefix
+  import Ecto.Changeset
+
+  @primary_key {:uuid, UUIDv7, autogenerate: true}
+  @foreign_key_type UUIDv7
+
+  @statuses ~w(active paused failing gone)
+
+  schema "phoenix_kit_instagram_accounts" do
+    field(:username, :string)
+    field(:instagram_id, :string)
+    field(:full_name, :string)
+    field(:is_private, :boolean, default: false)
+    field(:status, :string, default: "active")
+    field(:owner_ref, :string)
+    field(:profile_picture_file_uuid, UUIDv7)
+    field(:profile_picture_id, :string)
+    field(:next_check_at, :utc_datetime)
+    field(:last_checked_at, :utc_datetime)
+    field(:last_success_at, :utc_datetime)
+    field(:failure_count, :integer, default: 0)
+    field(:last_error, :string)
+    field(:media_count, :integer, default: 0)
+
+    timestamps(type: :utc_datetime)
+  end
+
+  def statuses, do: @statuses
+
+  @doc "Instagram usernames: letters, digits, `.` and `_`, at most 30 characters."
+  def normalize_username(username) when is_binary(username) do
+    username
+    |> String.trim()
+    |> String.replace_prefix("@", "")
+    |> String.replace(~r{^(https?://)?(www\.)?instagram\.com/}i, "")
+    |> String.trim_trailing("/")
+    |> String.downcase()
+  end
+
+  def normalize_username(_), do: ""
+
+  def create_changeset(account, attrs) do
+    account
+    |> cast(attrs, [:username, :owner_ref, :next_check_at])
+    |> update_change(:username, &normalize_username/1)
+    |> validate_required([:username])
+    |> validate_format(:username, ~r/^[a-z0-9._]{1,30}$/, message: "is not an Instagram username")
+    |> unique_constraint(:username, name: :phoenix_kit_instagram_accounts_username_index)
+  end
+
+  def update_changeset(account, attrs) do
+    account
+    |> cast(attrs, [
+      :username,
+      :instagram_id,
+      :full_name,
+      :is_private,
+      :status,
+      :owner_ref,
+      :profile_picture_file_uuid,
+      :profile_picture_id,
+      :next_check_at,
+      :last_checked_at,
+      :last_success_at,
+      :failure_count,
+      :last_error,
+      :media_count
+    ])
+    |> update_change(:username, &normalize_username/1)
+    |> validate_inclusion(:status, @statuses)
+    |> unique_constraint(:username, name: :phoenix_kit_instagram_accounts_username_index)
+  end
+end

@@ -1,0 +1,294 @@
+defmodule PhoenixKitInstagram.Migrations do
+  @moduledoc """
+  Versioned migration coordinator for `phoenix_kit_instagram`, returned from
+  `PhoenixKitInstagram.migration_module/0`.
+
+  `mix phoenix_kit.update` compares `migrated_version_runtime/1` (what the
+  database has) with `current_version/0` (what this code needs) and, when
+  behind, generates a host migration that calls `up/1`. The version is a
+  `COMMENT ON TABLE` on `phoenix_kit_instagram_accounts`, the pattern of
+  `phoenix_kit_boards`.
+
+  Versions:
+
+    * `0` — not installed
+    * `1` — accounts, posts, media and fetches
+  """
+
+  use Ecto.Migration
+
+  alias PhoenixKit.Migrations.Postgres.Helpers
+
+  @current_version 1
+  @default_prefix "public"
+  @version_table "phoenix_kit_instagram_accounts"
+
+  @doc "The version this code expects the schema to be at."
+  @spec current_version() :: pos_integer()
+  def current_version, do: @current_version
+
+  @doc "Migrate up to (and including) the target version. Migration context only."
+  @spec up(keyword()) :: :ok
+  def up(opts \\ []) do
+    opts = with_defaults(opts, @current_version)
+    installed = read_version(repo(), opts.escaped_prefix)
+
+    if installed < opts.version do
+      Enum.each((installed + 1)..opts.version, &step(&1, :up, opts.prefix))
+    end
+
+    record_version(opts.prefix, max(installed, opts.version))
+    :ok
+  end
+
+  @doc "Roll back. Migration context only."
+  @spec down(keyword()) :: :ok
+  def down(opts \\ []) do
+    opts = with_defaults(opts, 0)
+    installed = read_version(repo(), opts.escaped_prefix)
+
+    if installed > opts.version do
+      Enum.each(installed..(opts.version + 1)//-1, &step(&1, :down, opts.prefix))
+    end
+
+    if opts.version > 0, do: record_version(opts.prefix, opts.version)
+    :ok
+  end
+
+  @doc "The installed version, read through PhoenixKit's repo (for Mix tasks)."
+  @spec migrated_version_runtime(keyword()) :: non_neg_integer()
+  def migrated_version_runtime(opts \\ []) do
+    opts = with_defaults(opts, @current_version)
+    read_version(PhoenixKit.RepoHelper.repo(), opts.escaped_prefix)
+  rescue
+    _ -> 0
+  end
+
+  # ── v1 ──────────────────────────────────────────────────────────────────
+
+  defp step(1, :up, prefix) do
+    create_if_not_exists table(:phoenix_kit_instagram_accounts,
+                           primary_key: false,
+                           prefix: prefix
+                         ) do
+      add(:uuid, :uuid,
+        primary_key: true,
+        null: false,
+        default: fragment(Helpers.uuid_v7_call(prefix))
+      )
+
+      add(:username, :string, null: false)
+      add(:instagram_id, :string)
+      add(:full_name, :string)
+      add(:is_private, :boolean, null: false, default: false)
+      # active | paused | failing | gone
+      add(:status, :string, null: false, default: "active")
+      # Free text the host application may use to say whose account this is.
+      add(:owner_ref, :string)
+      add(:profile_picture_file_uuid, :uuid)
+      add(:profile_picture_id, :string)
+      add(:next_check_at, :utc_datetime)
+      add(:last_checked_at, :utc_datetime)
+      add(:last_success_at, :utc_datetime)
+      add(:failure_count, :integer, null: false, default: 0)
+      add(:last_error, :text)
+      add(:media_count, :integer, null: false, default: 0)
+      timestamps(type: :utc_datetime)
+    end
+
+    execute("""
+    CREATE UNIQUE INDEX IF NOT EXISTS phoenix_kit_instagram_accounts_username_index
+    ON #{Helpers.qualify_table("phoenix_kit_instagram_accounts", prefix)} (lower(username))
+    """)
+
+    create_if_not_exists(index(:phoenix_kit_instagram_accounts, [:instagram_id], prefix: prefix))
+
+    create_if_not_exists(
+      index(:phoenix_kit_instagram_accounts, [:status, :next_check_at], prefix: prefix)
+    )
+
+    create_if_not_exists(index(:phoenix_kit_instagram_accounts, [:owner_ref], prefix: prefix))
+
+    create_if_not_exists table(:phoenix_kit_instagram_posts, primary_key: false, prefix: prefix) do
+      add(:uuid, :uuid,
+        primary_key: true,
+        null: false,
+        default: fragment(Helpers.uuid_v7_call(prefix))
+      )
+
+      add(
+        :account_uuid,
+        references(:phoenix_kit_instagram_accounts,
+          column: :uuid,
+          type: :uuid,
+          on_delete: :delete_all,
+          prefix: prefix
+        ),
+        null: false
+      )
+
+      add(:instagram_id, :string, null: false)
+      add(:shortcode, :string)
+      # photo | video | carousel
+      add(:kind, :string, null: false)
+      add(:taken_at, :utc_datetime)
+      add(:caption, :text)
+      add(:frames_expected, :integer, null: false, default: 1)
+      timestamps(type: :utc_datetime)
+    end
+
+    create_if_not_exists(
+      unique_index(:phoenix_kit_instagram_posts, [:instagram_id], prefix: prefix)
+    )
+
+    create_if_not_exists(
+      index(:phoenix_kit_instagram_posts, [:account_uuid, :taken_at], prefix: prefix)
+    )
+
+    create_if_not_exists(index(:phoenix_kit_instagram_posts, [:shortcode], prefix: prefix))
+
+    create_if_not_exists table(:phoenix_kit_instagram_media, primary_key: false, prefix: prefix) do
+      add(:uuid, :uuid,
+        primary_key: true,
+        null: false,
+        default: fragment(Helpers.uuid_v7_call(prefix))
+      )
+
+      add(
+        :post_uuid,
+        references(:phoenix_kit_instagram_posts,
+          column: :uuid,
+          type: :uuid,
+          on_delete: :delete_all,
+          prefix: prefix
+        ),
+        null: false
+      )
+
+      add(
+        :account_uuid,
+        references(:phoenix_kit_instagram_accounts,
+          column: :uuid,
+          type: :uuid,
+          on_delete: :delete_all,
+          prefix: prefix
+        ),
+        null: false
+      )
+
+      add(:instagram_id, :string, null: false)
+      add(:position, :integer, null: false, default: 1)
+      # photo | video
+      add(:kind, :string, null: false)
+      add(:taken_at, :utc_datetime)
+      add(:alt_text, :text)
+      # A carousel frame's own caption ("multiple captions"); nil otherwise.
+      add(:caption, :text)
+      add(:width, :integer)
+      add(:height, :integer)
+      add(:duration_ms, :integer)
+      add(:file_uuid, :uuid)
+      add(:poster_file_uuid, :uuid)
+      timestamps(type: :utc_datetime)
+    end
+
+    create_if_not_exists(
+      unique_index(:phoenix_kit_instagram_media, [:instagram_id], prefix: prefix)
+    )
+
+    create_if_not_exists(
+      index(:phoenix_kit_instagram_media, [:account_uuid, :taken_at], prefix: prefix)
+    )
+
+    create_if_not_exists(
+      index(:phoenix_kit_instagram_media, [:post_uuid, :position], prefix: prefix)
+    )
+
+    create_if_not_exists(index(:phoenix_kit_instagram_media, [:file_uuid], prefix: prefix))
+    create_if_not_exists(index(:phoenix_kit_instagram_media, [:poster_file_uuid], prefix: prefix))
+
+    create_if_not_exists table(:phoenix_kit_instagram_fetches, primary_key: false, prefix: prefix) do
+      add(:uuid, :uuid,
+        primary_key: true,
+        null: false,
+        default: fragment(Helpers.uuid_v7_call(prefix))
+      )
+
+      add(
+        :account_uuid,
+        references(:phoenix_kit_instagram_accounts,
+          column: :uuid,
+          type: :uuid,
+          on_delete: :nilify_all,
+          prefix: prefix
+        )
+      )
+
+      # account | post
+      add(:kind, :string, null: false)
+      add(:username, :string)
+      add(:started_at, :utc_datetime_usec, null: false)
+      add(:finished_at, :utc_datetime_usec)
+      # ok | error | skipped
+      add(:result, :string, null: false)
+      add(:new_posts, :integer, null: false, default: 0)
+      add(:new_media, :integer, null: false, default: 0)
+      add(:api_calls, :integer, null: false, default: 0)
+      add(:error, :text)
+      add(:inserted_at, :utc_datetime, null: false, default: fragment("now()"))
+    end
+
+    create_if_not_exists(index(:phoenix_kit_instagram_fetches, [:started_at], prefix: prefix))
+
+    create_if_not_exists(
+      index(:phoenix_kit_instagram_fetches, [:account_uuid, :started_at], prefix: prefix)
+    )
+  end
+
+  defp step(1, :down, prefix) do
+    drop_if_exists(table(:phoenix_kit_instagram_fetches, prefix: prefix))
+    drop_if_exists(table(:phoenix_kit_instagram_media, prefix: prefix))
+    drop_if_exists(table(:phoenix_kit_instagram_posts, prefix: prefix))
+    drop_if_exists(table(:phoenix_kit_instagram_accounts, prefix: prefix))
+  end
+
+  # ── internals ───────────────────────────────────────────────────────────
+
+  defp record_version(_prefix, 0), do: :ok
+
+  defp record_version(prefix, version) do
+    execute("COMMENT ON TABLE #{Helpers.qualify_table(@version_table, prefix)} IS '#{version}'")
+  end
+
+  defp with_defaults(opts, version) do
+    opts = Enum.into(opts, %{prefix: @default_prefix, version: version})
+    Map.put(opts, :escaped_prefix, String.replace(opts.prefix, "'", "''"))
+  end
+
+  # 0 when the table is absent; the comment's number when stamped; 1 for an
+  # unstamped table that has V1's `failure_count` column.
+  defp read_version(repo, escaped_prefix) do
+    query = """
+    SELECT c.oid IS NOT NULL,
+           pg_catalog.obj_description(c.oid, 'pg_class'),
+           EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = '#{escaped_prefix}'
+                     AND table_name = '#{@version_table}'
+                     AND column_name = 'failure_count')
+    FROM pg_namespace n
+    LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = '#{@version_table}'
+    WHERE n.nspname = '#{escaped_prefix}'
+    """
+
+    case repo.query(query, [], log: false) do
+      {:ok, %{rows: [[true, comment, has_v1?]]}} ->
+        case Integer.parse(String.trim(comment || "")) do
+          {version, ""} -> version
+          _ -> if has_v1?, do: 1, else: 0
+        end
+
+      _ ->
+        0
+    end
+  end
+end
