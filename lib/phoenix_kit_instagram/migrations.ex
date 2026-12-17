@@ -19,7 +19,7 @@ defmodule PhoenixKitInstagram.Migrations do
 
   alias PhoenixKit.Migrations.Postgres.Helpers
 
-  @current_version 1
+  @current_version 2
   @default_prefix "public"
   @version_table "phoenix_kit_instagram_accounts"
 
@@ -243,6 +243,19 @@ defmodule PhoenixKitInstagram.Migrations do
     create_if_not_exists(
       index(:phoenix_kit_instagram_fetches, [:account_uuid, :started_at], prefix: prefix)
     )
+  end
+
+  # V2: each account's folder in the Instagram media library.
+  defp step(2, :up, prefix) do
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      add_if_not_exists(:folder_uuid, :uuid)
+    end
+  end
+
+  defp step(2, :down, prefix) do
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      remove_if_exists(:folder_uuid, :uuid)
+    end
   end
 
   defp step(1, :down, prefix) do

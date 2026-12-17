@@ -22,8 +22,12 @@ and carousels frame by frame, with captions and alt text.
 - Files go into one storage library, **Instagram**. Its storage profile decides where
   they live (local disk, Hetzner, S3, R2 …). Moving them later is a setting under
   Settings → Media, not a code change.
-- Removing an account deletes its rows and its files. A file that another account
-  still uses is kept.
+- Each account has a folder ("@username") in the library, and every file gets a title,
+  alt text and description in PhoenixKit's own fields, so the media browser, pickers and
+  galleries show them. A file another account already stored gets a shortcut in this
+  account's folder. Text written by staff is never overwritten.
+- Removing an account deletes its rows, its files and its folder. A file that another
+  account still uses is kept.
 - Admin pages:
   - **Instagram → Accounts:** search, add, fetch now, pause, resume, remove, and
     fetch a single post by URL.
@@ -90,6 +94,9 @@ config :phoenix_kit_instagram, provider: MyApp.FakeInstagramProvider
 | `phoenix_kit_instagram_posts` | One row per post: photo, video or carousel |
 | `phoenix_kit_instagram_media` | One row per stored picture, video or carousel frame, pointing at storage files |
 | `phoenix_kit_instagram_fetches` | Every visit, with its result and the API calls it used |
+
+After upgrading from 0.1 (no folders), `PhoenixKitInstagram.Importer.refile(account)` files an
+account's existing media.
 
 The module owns its migrations (`PhoenixKitInstagram.Migrations`), which
 `mix phoenix_kit.update` runs.

@@ -247,7 +247,7 @@ defmodule PhoenixKitInstagram.Web.AccountsLive do
                     icon="hero-trash"
                     label="Remove"
                     variant="error"
-                    confirm={"Stop following @#{a.username} and delete its #{a.media_count} stored files? This cannot be undone."}
+                    confirm={"Stop following @#{a.username} and delete its stored files and folder? Files another account also uses are kept. This cannot be undone."}
                     phx-click="remove"
                     phx-value-uuid={a.uuid}
                   />

@@ -153,6 +153,19 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
             <dd>{if @account.status == "paused", do: "paused", else: relative(@account.next_check_at)}</dd>
             <dt :if={@account.last_error} class="text-base-content/60">Last error</dt>
             <dd :if={@account.last_error} class="text-error text-xs break-all">{@account.last_error}</dd>
+            <dt :if={@account.folder_uuid} class="text-base-content/60">Files</dt>
+            <dd :if={@account.folder_uuid}>
+              <.link
+                navigate={
+                  PhoenixKit.Utils.Routes.path(
+                    "/admin/media/library/#{PhoenixKitInstagram.MediaStore.library_slug()}?folder=#{@account.folder_uuid}"
+                  )
+                }
+                class="link"
+              >
+                Open in Media
+              </.link>
+            </dd>
           </dl>
           <div :if={@manage} class="flex flex-wrap gap-2">
             <button type="button" phx-click="fetch_now" class="btn btn-sm">Fetch now</button>
@@ -166,7 +179,7 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
               type="button"
               phx-click="remove"
               class="btn btn-sm btn-ghost text-error"
-              data-confirm={"Stop following @#{@account.username} and delete its #{@media.total} stored files? This cannot be undone."}
+              data-confirm={"Stop following @#{@account.username} and delete its stored files and folder? Files another account also uses are kept. This cannot be undone."}
             >
               Remove
             </button>

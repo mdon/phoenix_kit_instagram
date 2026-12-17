@@ -8,11 +8,22 @@ defmodule PhoenixKitInstagram.MediaStore do
   It is an ordinary system library, not a hidden one: core serves every file
   of a hidden library as private (expiring links, never a CDN), and these
   pictures are shown on public pages.
+
+  Each account has a folder in it ("@username"), and each stored file gets a
+  title, alt text and description in PhoenixKit's own fields (the site's
+  primary language), so the media browser, pickers and galleries show them.
+  A file whose bytes another account already stored keeps its home folder and
+  gets a link (shortcut) in this account's folder; text staff have written is
+  never overwritten.
   """
+
+  require Logger
+  import Ecto.Query
 
   alias PhoenixKit.Modules.Storage
   alias PhoenixKit.Modules.Storage.Libraries
   alias PhoenixKitInstagram.Config
+  alias PhoenixKitInstagram.Schemas.Account
 
   @slug "phoenix-kit-instagram"
 
@@ -59,6 +70,110 @@ defmodule PhoenixKitInstagram.MediaStore do
   end
 
   def store(_url, _kind, _filename), do: {:error, :no_url}
+
+  @doc """
+  Files a stored file under `account`: its folder (home, or a link when the
+  file already lives elsewhere) and its text, when it has none yet.
+  `details` holds `"title"`, `"alt"` and `"description"`. Never fails a
+  visit: problems are logged.
+  """
+  def place(file_uuid, %Account{} = account, details) when is_binary(file_uuid) do
+    with {:ok, folder_uuid} <- folder(account),
+         %Storage.File{} = file <- Storage.get_file(file_uuid) do
+      put_in_folder(file, folder_uuid)
+      put_details(file, details)
+    end
+
+    :ok
+  rescue
+    e ->
+      Logger.warning(
+        "[instagram] filing #{file_uuid} for @#{account.username}: #{Exception.message(e)}"
+      )
+
+      :ok
+  end
+
+  def place(_file_uuid, _account, _details), do: :ok
+
+  @doc "The account's folder in the library, created (or renamed) as needed."
+  def folder(%Account{} = account) do
+    name = "@" <> account.username
+    repo = PhoenixKit.RepoHelper.repo()
+    stored = repo.one(from(a in Account, where: a.uuid == ^account.uuid, select: a.folder_uuid))
+
+    with {:ok, library} <- library() do
+      case stored && Storage.get_folder(stored) do
+        %{trashed_at: nil} = folder ->
+          if folder.name != name, do: Storage.update_folder(folder, %{name: name})
+          {:ok, folder.uuid}
+
+        _ ->
+          with {:ok, folder} <- find_or_create_folder(name, library.uuid) do
+            repo.update_all(from(a in Account, where: a.uuid == ^account.uuid),
+              set: [folder_uuid: folder.uuid]
+            )
+
+            {:ok, folder.uuid}
+          end
+      end
+    end
+  end
+
+  defp find_or_create_folder(name, library_uuid) do
+    existing = fn ->
+      Storage.list_folders(nil, nil, library_uuid: library_uuid) |> Enum.find(&(&1.name == name))
+    end
+
+    case existing.() do
+      nil ->
+        case Storage.create_folder(%{name: name, library_uuid: library_uuid}) do
+          {:ok, folder} -> {:ok, folder}
+          # Made by a concurrent visit meanwhile.
+          error -> if f = existing.(), do: {:ok, f}, else: error
+        end
+
+      folder ->
+        {:ok, folder}
+    end
+  end
+
+  @doc "Removes an account's folder. Files still living in it move to the top level."
+  def delete_folder(nil), do: :ok
+
+  def delete_folder(folder_uuid) do
+    case Storage.get_folder(folder_uuid) do
+      nil -> :ok
+      folder -> Storage.delete_folder(folder)
+    end
+
+    :ok
+  end
+
+  defp put_in_folder(%{folder_uuid: nil} = file, folder_uuid),
+    do: Storage.move_file_to_folder(file.uuid, folder_uuid)
+
+  defp put_in_folder(%{folder_uuid: folder_uuid}, folder_uuid), do: :ok
+
+  # Lives in another account's folder (same bytes): a link here, once.
+  defp put_in_folder(file, folder_uuid), do: Storage.create_folder_link(folder_uuid, file.uuid)
+
+  defp put_details(%{data: data} = file, details) when data in [nil, %{}] do
+    attrs =
+      details
+      |> Map.take(["title", "alt", "description"])
+      |> Map.new(fn {k, v} -> {k, v |> to_string() |> String.slice(0, limit(k))} end)
+      |> Enum.reject(fn {_, v} -> v == "" end)
+      |> Map.new()
+
+    if attrs != %{}, do: Storage.update_file_details(file, attrs)
+  end
+
+  defp put_details(_file, _details), do: :ok
+
+  defp limit("alt"), do: 500
+  defp limit("title"), do: 255
+  defp limit(_), do: 2000
 
   # Storage looks for an existing copy of the same bytes before inserting, but
   # two visits storing the same file at once (a repost, a shared avatar) can

@@ -133,6 +133,7 @@ defmodule PhoenixKitInstagram.Accounts do
 
     with {:ok, deleted} <- repo().delete(account) do
       MediaStore.delete([account.profile_picture_file_uuid | files])
+      MediaStore.delete_folder(account.folder_uuid)
       log("instagram.account_removed", account, opts[:actor_uuid])
       Events.account_changed(deleted)
       {:ok, deleted}

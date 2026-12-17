@@ -132,6 +132,20 @@ defmodule PhoenixKitInstagram.Importer do
 
     with {:ok, file_uuid} <- MediaStore.store(frame.url, frame.kind, base),
          {:ok, poster_uuid} <- store_poster(frame, base) do
+      title = title(account, post, position)
+      text = frame.caption || post.caption
+
+      MediaStore.place(file_uuid, account, %{
+        "title" => title,
+        "alt" => frame.alt_text,
+        "description" => text
+      })
+
+      MediaStore.place(poster_uuid, account, %{
+        "title" => title <> " (cover)",
+        "alt" => frame.alt_text
+      })
+
       {:ok,
        %{
          instagram_id: frame.instagram_id,
@@ -157,4 +171,57 @@ defmodule PhoenixKitInstagram.Importer do
   end
 
   defp store_poster(_frame, _base), do: {:ok, nil}
+
+  @doc """
+  Files an account's already stored media into its folder with titles and
+  text (media stored before module V2, or after a file was moved by hand).
+  Text staff have written is kept. Answers the number of files looked at.
+  """
+  def refile(%Account{} = account) do
+    rows =
+      repo().all(
+        from(m in Media,
+          join: p in assoc(m, :post),
+          where: m.account_uuid == ^account.uuid,
+          select: {m, p}
+        )
+      )
+
+    for {media, post} <- rows do
+      title =
+        title(
+          account,
+          %{taken_at: post.taken_at, frames: List.duplicate(nil, post.frames_expected || 1)},
+          media.position
+        )
+
+      MediaStore.place(media.file_uuid, account, %{
+        "title" => title,
+        "alt" => media.alt_text,
+        "description" => media.caption || post.caption
+      })
+
+      MediaStore.place(media.poster_file_uuid, account, %{
+        "title" => title <> " (cover)",
+        "alt" => media.alt_text
+      })
+    end
+
+    MediaStore.place(account.profile_picture_file_uuid, account, %{
+      "title" => "@#{account.username} · profile picture",
+      "alt" => "Profile picture of @#{account.username}"
+    })
+
+    length(rows)
+  end
+
+  # "@someone · 2026-12-10 · 2/3"
+  defp title(account, post, position) do
+    date = post.taken_at && post.taken_at |> DateTime.to_date() |> Date.to_iso8601()
+    frames = length(post.frames)
+
+    ["@" <> account.username, date, if(frames > 1, do: "#{position}/#{frames}")]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(" · ")
+  end
 end

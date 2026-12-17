@@ -24,6 +24,7 @@ defmodule PhoenixKitInstagram.Schemas.Account do
     field(:failure_count, :integer, default: 0)
     field(:last_error, :string)
     field(:media_count, :integer, default: 0)
+    field(:folder_uuid, UUIDv7)
 
     timestamps(type: :utc_datetime)
   end
@@ -67,7 +68,8 @@ defmodule PhoenixKitInstagram.Schemas.Account do
       :last_success_at,
       :failure_count,
       :last_error,
-      :media_count
+      :media_count,
+      :folder_uuid
     ])
     |> update_change(:username, &normalize_username/1)
     |> validate_inclusion(:status, @statuses)

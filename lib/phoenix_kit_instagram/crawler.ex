@@ -131,6 +131,11 @@ defmodule PhoenixKitInstagram.Crawler do
     else
       case MediaStore.store(url, :photo, "#{account.username}-avatar") do
         {:ok, uuid} ->
+          MediaStore.place(uuid, account, %{
+            "title" => "@#{account.username} · profile picture",
+            "alt" => "Profile picture of @#{account.username}"
+          })
+
           %{profile_picture_file_uuid: uuid, profile_picture_id: pic_id}
 
         {:error, reason} ->
