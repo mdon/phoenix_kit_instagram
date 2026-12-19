@@ -167,6 +167,9 @@ defmodule PhoenixKitInstagram do
   @impl PhoenixKit.Module
   def css_sources, do: [:phoenix_kit_instagram]
 
+  @doc "Nodes for PhoenixKit Automation: see `PhoenixKitInstagram.AutomationNodes`."
+  def automation_nodes, do: PhoenixKitInstagram.AutomationNodes.nodes()
+
   # The storage orphan check must never take a file these tables point at.
   @impl PhoenixKit.Module
   def file_references do
