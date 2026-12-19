@@ -34,7 +34,9 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
          |> load(account)}
     end
   rescue
-    ArgumentError -> {:noreply, push_navigate(socket, to: accounts_path())}
+    # A page number or an id that is not one: back to the list.
+    _ in [ArgumentError, Ecto.Query.CastError] ->
+      {:noreply, push_navigate(socket, to: accounts_path())}
   end
 
   defp load(socket, account) do
@@ -57,8 +59,13 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
     with true <- manage?(socket),
          :ok <- not_paused(account),
          {:ok, _} <- Accounts.make_due(account),
-         {:ok, _} <- account.uuid |> Visit.new_for() |> Oban.insert() do
-      {:noreply, put_flash(socket, :info, "Queued for a visit.")}
+         {:ok, job} <- account.uuid |> Visit.new_for() |> Oban.insert() do
+      {:noreply,
+       put_flash(
+         socket,
+         :info,
+         if(job.conflict?, do: "A visit is already queued.", else: "Queued for a visit.")
+       )}
     else
       {:error, :paused} ->
         {:noreply, put_flash(socket, :error, "It is paused: resume it to fetch it.")}

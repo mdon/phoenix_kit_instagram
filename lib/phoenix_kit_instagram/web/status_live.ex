@@ -121,7 +121,7 @@ defmodule PhoenixKitInstagram.Web.StatusLive do
           <button :if={@manage} type="button" phx-click="lift_hold" class="btn btn-sm">Go on now</button>
         </div>
         <p class="text-sm text-base-content/60 mt-2">
-          Every 5 minutes the next {Config.accounts_per_run()} due accounts are visited; each account
+          Every 5 minutes the next {Config.accounts_per_run()} due accounts (more when many are due) are visited; each account
           about every {Config.check_interval_hours()} h. A failing account waits longer each time
           and does not stop the others.
         </p>

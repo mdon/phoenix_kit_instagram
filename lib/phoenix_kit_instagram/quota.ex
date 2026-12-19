@@ -17,7 +17,9 @@ defmodule PhoenixKitInstagram.Quota do
 
       Settings.update_setting(
         @key,
-        Jason.encode!(%{remaining: remaining, limit: limit, at: now})
+        Jason.encode!(%{remaining: remaining, limit: limit, at: now}),
+        # A machine stamp: no settings-history row each minute.
+        history: false
       )
     end
 

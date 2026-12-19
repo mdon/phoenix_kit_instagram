@@ -147,14 +147,13 @@ defmodule PhoenixKitInstagram.Accounts do
     now = DateTime.utc_now()
     [d1, d2, d3] = for d <- [1, 2, 3], do: DateTime.add(now, -d * 86_400)
 
-    stale = fn since -> dynamic([a], is_nil(a.last_success_at) or a.last_success_at < ^since) end
-
     {a, b, c} =
       from(a in Account,
         where: a.status == "active",
         select:
-          {filter(count(a.uuid), ^stale.(d1)), filter(count(a.uuid), ^stale.(d2)),
-           filter(count(a.uuid), ^stale.(d3))}
+          {filter(count(a.uuid), is_nil(a.last_success_at) or a.last_success_at < ^d1),
+           filter(count(a.uuid), is_nil(a.last_success_at) or a.last_success_at < ^d2),
+           filter(count(a.uuid), is_nil(a.last_success_at) or a.last_success_at < ^d3)}
       )
       |> repo().one()
 
@@ -439,24 +438,25 @@ defmodule PhoenixKitInstagram.Accounts do
   def record_success(account, attrs) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
     # The row as it is now: a pause made while the visit ran must stand.
-    account = get(account.uuid) || account
+    # Removed meanwhile: nothing to record.
+    with %Account{} = account <- get(account.uuid) || {:error, :account_gone} do
+      hours =
+        if attrs[:is_private],
+          do: Config.private_recheck_days() * 24,
+          else: interval_for(account)
 
-    hours =
-      if attrs[:is_private],
-        do: Config.private_recheck_days() * 24,
-        else: interval_for(account)
-
-    update(
-      account,
-      Map.merge(attrs, %{
-        status: if(account.status == "paused", do: "paused", else: "active"),
-        failure_count: 0,
-        last_error: nil,
-        last_checked_at: now,
-        last_success_at: now,
-        next_check_at: DateTime.add(now, hours * 3600)
-      })
-    )
+      update(
+        account,
+        Map.merge(attrs, %{
+          status: if(account.status == "paused", do: "paused", else: "active"),
+          failure_count: 0,
+          last_error: nil,
+          last_checked_at: now,
+          last_success_at: now,
+          next_check_at: DateTime.add(now, hours * 3600)
+        })
+      )
+    end
   end
 
   @doc """
@@ -475,7 +475,8 @@ defmodule PhoenixKitInstagram.Accounts do
           from(s in AccountStat,
             update: [
               set: [
-                follower_count: fragment("COALESCE(EXCLUDED.follower_count, ?)", s.follower_count),
+                follower_count:
+                  fragment("COALESCE(EXCLUDED.follower_count, ?)", s.follower_count),
                 following_count:
                   fragment("COALESCE(EXCLUDED.following_count, ?)", s.following_count),
                 posts_count: fragment("COALESCE(EXCLUDED.posts_count, ?)", s.posts_count)
@@ -508,36 +509,38 @@ defmodule PhoenixKitInstagram.Accounts do
   """
   def record_failure(account, error) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
-    account = get(account.uuid) || account
-    failures = account.failure_count + 1
-    error_text = error |> inspect() |> String.slice(0, 500)
-    gone? = error == :not_found and account.last_error == inspect(:not_found)
 
-    status =
-      cond do
-        account.status in ["paused", "gone"] -> account.status
-        gone? -> "gone"
-        failures >= 3 -> "failing"
-        true -> account.status
-      end
+    with %Account{} = account <- get(account.uuid) || {:error, :account_gone} do
+      failures = account.failure_count + 1
+      error_text = error |> inspect() |> String.slice(0, 500)
+      gone? = error == :not_found and account.last_error == inspect(:not_found)
 
-    result =
-      update(account, %{
-        status: status,
-        failure_count: failures,
-        last_error: error_text,
-        last_checked_at: now,
-        next_check_at:
-          if(status == "gone",
-            do: nil,
-            else: DateTime.add(now, backoff_hours(failures, account) * 3600)
-          )
-      })
+      status =
+        cond do
+          account.status in ["paused", "gone"] -> account.status
+          gone? -> "gone"
+          failures >= 3 -> "failing"
+          true -> account.status
+        end
 
-    if status in ["failing", "gone"] and status != account.status,
-      do: Alerts.accounts_in_trouble(counts())
+      result =
+        update(account, %{
+          status: status,
+          failure_count: failures,
+          last_error: error_text,
+          last_checked_at: now,
+          next_check_at:
+            if(status == "gone",
+              do: nil,
+              else: DateTime.add(now, backoff_hours(failures, account) * 3600)
+            )
+        })
 
-    result
+      if status in ["failing", "gone"] and status != account.status,
+        do: Alerts.accounts_in_trouble(counts())
+
+      result
+    end
   end
 
   @doc false

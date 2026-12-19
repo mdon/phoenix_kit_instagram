@@ -22,6 +22,8 @@ defmodule PhoenixKitInstagram.Importer do
 
   defp repo, do: PhoenixKit.RepoHelper.repo()
 
+  @retry_days 7
+
   @doc """
   The Instagram ids of `posts` this account already has complete: every
   frame stored (with its file, if the account keeps files). One query.
@@ -37,17 +39,22 @@ defmodule PhoenixKitInstagram.Importer do
         from(p in Post,
           where: p.account_uuid == ^account.uuid and p.instagram_id in ^ids,
           left_join: m in Media,
-          on: m.post_uuid == p.uuid and (not ^with_files? or not is_nil(m.file_uuid)),
-          group_by: p.instagram_id,
-          select: {p.instagram_id, count(m.uuid)}
+          on: m.post_uuid == p.uuid and (not (^with_files?) or not is_nil(m.file_uuid)),
+          group_by: [p.instagram_id, p.inserted_at],
+          select: {p.instagram_id, {count(m.uuid), p.inserted_at}}
         )
         |> repo().all()
         |> Map.new()
       end
 
+    give_up = DateTime.add(DateTime.utc_now(), -@retry_days * 86_400)
+
     for post <- posts,
-        n = counts[post.instagram_id],
-        is_integer(n) and n >= expected(post),
+        {n, inserted} = counts[post.instagram_id] || {nil, nil},
+        is_integer(n),
+        # A frame that still can't be stored a week on (too big, gone from
+        # the CDN) is not tried on every visit for ever.
+        n >= expected(post) or (n > 0 and DateTime.compare(inserted, give_up) == :lt),
         into: MapSet.new(),
         do: post.instagram_id
   end
@@ -60,9 +67,7 @@ defmodule PhoenixKitInstagram.Importer do
 
   @doc "The newest `taken_at` among the account's stored posts, or nil."
   def newest_taken_at(%Account{} = account) do
-    repo().one(
-      from(p in Post, where: p.account_uuid == ^account.uuid, select: max(p.taken_at))
-    )
+    repo().one(from(p in Post, where: p.account_uuid == ^account.uuid, select: max(p.taken_at)))
   end
 
   @doc """
@@ -114,10 +119,12 @@ defmodule PhoenixKitInstagram.Importer do
 
     keep_files? = account.store_files != false
 
-    # New frames, and frames stored earlier without their file.
+    # New frames, and frames stored earlier without their file. A frame with
+    # no id or no address can't be stored or recognised later: left out.
     todo =
       post.frames
       |> Enum.with_index(1)
+      |> Enum.filter(fn {f, _} -> is_binary(f.instagram_id) and f.instagram_id != "" end)
       |> Enum.filter(fn {f, _} ->
         case stored[f.instagram_id] do
           nil -> true
@@ -126,7 +133,10 @@ defmodule PhoenixKitInstagram.Importer do
         end
       end)
 
-    results = Enum.map(todo, fn {frame, position} -> {frame, store_frame(account, post, frame, position)} end)
+    results =
+      Enum.map(todo, fn {frame, position} ->
+        {frame, store_frame(account, post, frame, position)}
+      end)
 
     ok = for {frame, {:ok, attrs}} <- results, do: {frame, attrs}
 
@@ -179,6 +189,9 @@ defmodule PhoenixKitInstagram.Importer do
           "[instagram] frame of #{post.shortcode} not saved: #{inspect(changeset.errors)}"
         )
 
+        # The file just stored has no row: let it go (it stays if another
+        # account uses the same bytes).
+        MediaStore.delete([attrs[:file_uuid], attrs[:poster_file_uuid]])
         []
     end
   end
@@ -377,8 +390,7 @@ defmodule PhoenixKitInstagram.Importer do
           where: m.account_uuid == ^account.uuid,
           # Not the whole post (its raw answer can be large).
           select:
-            {m,
-             %{taken_at: p.taken_at, frames_expected: p.frames_expected, caption: p.caption}}
+            {m, %{taken_at: p.taken_at, frames_expected: p.frames_expected, caption: p.caption}}
         )
       )
 

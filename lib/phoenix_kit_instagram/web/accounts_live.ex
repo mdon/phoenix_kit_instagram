@@ -135,8 +135,13 @@ defmodule PhoenixKitInstagram.Web.AccountsLive do
          %Account{} = account <- Accounts.get(uuid),
          :ok <- not_paused(account),
          {:ok, _} <- Accounts.make_due(account),
-         {:ok, _job} <- uuid |> Visit.new_for() |> Oban.insert() do
-      {:noreply, put_flash(socket, :info, "@#{account.username} is queued for a visit.")}
+         {:ok, job} <- uuid |> Visit.new_for() |> Oban.insert() do
+      text =
+        if job.conflict?,
+          do: "@#{account.username} already has a visit queued.",
+          else: "@#{account.username} is queued for a visit."
+
+      {:noreply, put_flash(socket, :info, text)}
     else
       {:error, :paused} ->
         {:noreply, put_flash(socket, :error, "It is paused: resume it to fetch it.")}

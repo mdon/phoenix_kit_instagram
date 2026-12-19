@@ -122,9 +122,11 @@ defmodule PhoenixKitInstagram.MediaStore do
   def folder(%Account{} = account) do
     name = "@" <> account.username
     repo = PhoenixKit.RepoHelper.repo()
-    stored = repo.one(from(a in Account, where: a.uuid == ^account.uuid, select: a.folder_uuid))
+    row = repo.one(from(a in Account, where: a.uuid == ^account.uuid, select: {a.folder_uuid}))
 
-    with {:ok, library} <- library() do
+    # Removed meanwhile (during its visit): no folder is made for it.
+    with {stored} <- row || {:error, :account_gone},
+         {:ok, library} <- library() do
       case stored && Storage.get_folder(stored) do
         %{trashed_at: nil} = folder ->
           if folder.name != name, do: Storage.update_folder(folder, %{name: name})

@@ -10,6 +10,7 @@ defmodule PhoenixKitInstagram.Hold do
 
   @until "instagram_hold_until"
   @reason "instagram_hold_reason"
+  @strike "instagram_hold_strike"
 
   @doc "How long each kind of trouble holds the crawler."
   def duration(:unauthorized), do: 6 * 3600
@@ -24,7 +25,23 @@ defmodule PhoenixKitInstagram.Hold do
   kept as it is (a key refused for 6 hours is not shortened by a rate limit
   met at the same time). Answers when the hold ends.
   """
-  def hold(reason) do
+  def hold(reason, account_uuid \\ nil)
+
+  # A key refused for one account may be that account (blocked, private):
+  # the crawler holds when a second account meets it within 15 minutes.
+  def hold(:unauthorized = reason, account_uuid) when is_binary(account_uuid) do
+    now = System.system_time(:second)
+
+    case Settings.get_setting(@strike, "") |> String.split("|") do
+      [other, at] when other != account_uuid ->
+        if now - String.to_integer(at) <= 900, do: hold(reason, nil), else: strike(account_uuid, now)
+
+      _ ->
+        strike(account_uuid, now)
+    end
+  end
+
+  def hold(reason, _account_uuid) do
     until = DateTime.utc_now() |> DateTime.add(duration(reason)) |> DateTime.truncate(:second)
 
     case current() do
@@ -38,16 +55,22 @@ defmodule PhoenixKitInstagram.Hold do
     end
   end
 
+  defp strike(account_uuid, now) do
+    Settings.update_setting(@strike, "#{account_uuid}|#{now}", history: false)
+    nil
+  end
+
   defp write(reason, until) do
-    Settings.update_setting(@until, DateTime.to_iso8601(until))
-    Settings.update_setting(@reason, Atom.to_string(reason))
+    Settings.update_setting(@until, DateTime.to_iso8601(until), history: false)
+    Settings.update_setting(@reason, Atom.to_string(reason), history: false)
     PhoenixKitInstagram.Alerts.held(reason, until)
     until
   end
 
   def lift do
-    Settings.update_setting(@until, "")
-    Settings.update_setting(@reason, "")
+    Settings.update_setting(@until, "", history: false)
+    Settings.update_setting(@reason, "", history: false)
+    Settings.update_setting(@strike, "", history: false)
     PhoenixKitInstagram.Alerts.clear(:held)
     :ok
   end

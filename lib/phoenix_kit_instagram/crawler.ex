@@ -93,12 +93,22 @@ defmodule PhoenixKitInstagram.Crawler do
           log(account, "account", started, "error", 0, 0, calls, inspect(reason))
           {:error, reason}
         else
-          finish_visit(account, profile, walk, picture, old_picture, {new_posts, media_uuids, errors}, calls, started)
+          finish_visit(
+            account,
+            profile,
+            walk,
+            picture,
+            old_picture,
+            {new_posts, media_uuids, errors},
+            calls,
+            started
+          )
         end
 
       {:error, reason} ->
-        if Hold.crawler_wide?(reason) do
-          Hold.hold(reason)
+        # `hold/2` answers nil for a first refused key, which counts against
+        # this account until a second account meets it too.
+        if Hold.crawler_wide?(reason) and Hold.hold(reason, account.uuid) do
           Accounts.make_due(account)
           log(account, "account", started, "held", 0, 0, calls, inspect(reason))
         else
@@ -110,38 +120,71 @@ defmodule PhoenixKitInstagram.Crawler do
     end
   end
 
-  defp finish_visit(account, profile, walk, picture, old_picture, {new_posts, media_uuids, errors}, calls, started) do
-    {:ok, account} =
-      Accounts.record_success(
-        account,
-        picture
-        |> Map.merge(%{
-          instagram_id: profile.instagram_id,
-          full_name: profile.full_name,
-          is_private: profile.is_private,
-          username: new_username(account, profile.username),
-          backfill_cursors: walk.cursors
-        })
-        |> Map.merge(
-          profile
-          |> Map.take([
-            :biography,
-            :external_url,
-            :is_verified,
-            :category,
-            :follower_count,
-            :following_count,
-            :posts_count
-          ])
-          |> Map.reject(fn {_, v} -> is_nil(v) end)
-        )
-      )
+  defp finish_visit(account, profile, walk, picture, old_picture, counts, calls, started) do
+    case record_visit(account, profile, walk, picture) do
+      {:ok, account} ->
+        finish_recorded(account, profile, walk, old_picture, counts, calls, started)
 
+      # Removed while it was being visited: its rows went with it.
+      {:error, :account_gone} ->
+        log(
+          nil,
+          "account",
+          started,
+          "skipped",
+          0,
+          0,
+          calls,
+          "removed during the visit",
+          account.username
+        )
+
+        {:error, :account_gone}
+    end
+  end
+
+  defp record_visit(account, profile, walk, picture) do
+    Accounts.record_success(
+      account,
+      picture
+      |> Map.merge(%{
+        instagram_id: profile.instagram_id,
+        full_name: profile.full_name,
+        is_private: profile.is_private,
+        username: new_username(account, profile.username),
+        backfill_cursors: walk.cursors
+      })
+      |> Map.merge(
+        profile
+        |> Map.take([
+          :biography,
+          :external_url,
+          :is_verified,
+          :category,
+          :follower_count,
+          :following_count,
+          :posts_count
+        ])
+        |> Map.reject(fn {_, v} -> is_nil(v) end)
+      )
+    )
+  end
+
+  defp finish_recorded(
+         account,
+         profile,
+         walk,
+         old_picture,
+         {new_posts, media_uuids, errors},
+         calls,
+         started
+       ) do
     Accounts.record_stats(account, profile)
 
     # A crawler-wide error on a later page: what came before is kept, and
     # the crawler holds.
-    if walk.stop_reason && Hold.crawler_wide?(walk.stop_reason), do: Hold.hold(walk.stop_reason)
+    if walk.stop_reason && Hold.crawler_wide?(walk.stop_reason),
+      do: Hold.hold(walk.stop_reason, account.uuid)
 
     # The old picture goes once no row points at it any more.
     if old_picture && old_picture != account.profile_picture_file_uuid,
@@ -150,10 +193,20 @@ defmodule PhoenixKitInstagram.Crawler do
     {:ok, account} = Accounts.refresh_media_count(account)
 
     notes =
-      [if(errors != [], do: inspect(Enum.take(errors, 5))), walk.stop_reason && "stopped: #{inspect(walk.stop_reason)}"]
+      [
+        if(errors != [], do: inspect(Enum.take(errors, 5))),
+        walk.stop_reason && "stopped: #{inspect(walk.stop_reason)}"
+      ]
       |> Enum.reject(&is_nil/1)
 
-    log(account, "account", started, "ok", new_posts, length(media_uuids), calls,
+    log(
+      account,
+      "account",
+      started,
+      "ok",
+      new_posts,
+      length(media_uuids),
+      calls,
       if(notes == [], do: nil, else: Enum.join(notes, "; "))
     )
 
@@ -252,40 +305,50 @@ defmodule PhoenixKitInstagram.Crawler do
   # budget ran out) or `{:stopped, cursor, reason}` (a page failed); or
   # `{:error, reason, calls}` when the very first page of the newest failed.
   defp walk(account, provider, conn, instagram_id, newest, start, budget) do
-    Enum.reduce_while(1..Config.max_pages(), %{posts: [], known: [], calls: 0, cursor: start, outcome: nil}, fn _, st ->
-      if budget != :infinity and st.calls >= budget do
-        {:halt, %{st | outcome: {:cut, st.cursor}}}
-      else
-        case counted(provider.fetch_posts(conn, instagram_id, st.cursor)) do
-          {:ok, %{posts: posts, next_cursor: next}, c} ->
-            known_ids = Importer.known_ids(account, posts)
-            {seen, new} = Enum.split_with(posts, &MapSet.member?(known_ids, &1.instagram_id))
-            st = %{st | posts: st.posts ++ new, known: st.known ++ seen, calls: st.calls + c}
+    Enum.reduce_while(
+      1..Config.max_pages(),
+      %{posts: [], known: [], calls: 0, cursor: start, outcome: nil},
+      fn _, st ->
+        if budget != :infinity and st.calls >= budget do
+          {:halt, %{st | outcome: {:cut, st.cursor}}}
+        else
+          case counted(provider.fetch_posts(conn, instagram_id, st.cursor)) |> posts_error() do
+            {:ok, %{posts: posts, next_cursor: next}, c} ->
+              known_ids = Importer.known_ids(account, posts)
+              {seen, new} = Enum.split_with(posts, &MapSet.member?(known_ids, &1.instagram_id))
+              st = %{st | posts: st.posts ++ new, known: st.known ++ seen, calls: st.calls + c}
 
-            cond do
-              reached_stored?(posts, known_ids, newest) or is_nil(next) ->
-                {:halt, %{st | outcome: :done}}
+              cond do
+                reached_stored?(posts, known_ids, newest) or is_nil(next) ->
+                  {:halt, %{st | outcome: :done}}
 
-              true ->
-                {:cont, %{st | cursor: next}}
-            end
+                true ->
+                  {:cont, %{st | cursor: next}}
+              end
 
-          {:error, reason, c} when is_nil(start) and st.posts == [] and st.known == [] and st.cursor == nil ->
-            {:halt, {:error, reason, st.calls + c}}
+            {:error, reason, c}
+            when is_nil(start) and st.posts == [] and st.known == [] and st.cursor == nil ->
+              {:halt, {:error, reason, st.calls + c}}
 
-          # A later page failing keeps what the earlier pages gave; the
-          # place is kept to try again.
-          {:error, reason, c} ->
-            {:halt, %{st | calls: st.calls + c, outcome: {:stopped, st.cursor, reason}}}
+            # A later page failing keeps what the earlier pages gave; the
+            # place is kept to try again.
+            {:error, reason, c} ->
+              {:halt, %{st | calls: st.calls + c, outcome: {:stopped, st.cursor, reason}}}
+          end
         end
       end
-    end)
+    )
     |> case do
       {:error, _, _} = error -> error
       %{outcome: nil} = st -> {:ok, %{st | outcome: {:cut, st.cursor}}}
       st -> {:ok, st}
     end
   end
+
+  # The profile was found, so a "not found" from the posts listing is not the
+  # account being gone (an endpoint moved, a provider hiccup).
+  defp posts_error({:error, :not_found, c}), do: {:error, :posts_not_found, c}
+  defp posts_error(other), do: other
 
   @doc false
   # The walk has reached what is already stored when the page's last post is
@@ -331,7 +394,8 @@ defmodule PhoenixKitInstagram.Crawler do
   # provider that sends no id: only when there is none stored yet).
   defp maybe_store_picture(account, %{profile_pic_url: url, profile_pic_id: pic_id})
        when is_binary(url) and url != "" do
-    if account.profile_picture_file_uuid && (is_nil(pic_id) or pic_id == account.profile_picture_id) do
+    if account.profile_picture_file_uuid &&
+         (is_nil(pic_id) or pic_id == account.profile_picture_id) do
       %{}
     else
       case MediaStore.store(url, :photo, "#{account.username}-avatar") do

@@ -299,13 +299,36 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
       # Tests plug in `Req.Test` here; nothing is set in production.
       |> Req.merge(Application.get_env(:phoenix_kit_instagram, :req_options, []))
 
+    request(req, path, params, 1)
+  end
+
+  # A rate limit is often per second: one retry after the wait the API asks
+  # for (2 to 10 seconds) before it becomes a hold.
+  defp request(req, path, params, retries) do
     case Req.get(req, url: path, params: params) do
+      {:ok, %{status: 429} = resp} when retries > 0 ->
+        Process.sleep(retry_after(resp))
+        request(req, path, params, retries - 1)
+
       {:ok, %{status: status} = resp} when status in 200..499 ->
         note_quota(resp)
         answer({:ok, resp})
 
       other ->
         answer(other)
+    end
+  end
+
+  defp retry_after(resp) do
+    case Req.Response.get_header(resp, "retry-after") do
+      [s | _] ->
+        case Integer.parse(s) do
+          {n, _} -> (n |> max(2) |> min(10)) * 1000
+          :error -> 3000
+        end
+
+      _ ->
+        2000 + :rand.uniform(3000)
     end
   end
 
