@@ -38,6 +38,8 @@ defmodule PhoenixKitInstagram.Migrations do
   @spec up(keyword()) :: :ok
   def up(opts \\ []) do
     opts = with_defaults(opts, @current_version)
+    # Run what earlier calls in the same migration queued before reading.
+    flush()
     installed = read_version(repo(), opts.escaped_prefix)
 
     if installed < opts.version do
@@ -52,6 +54,7 @@ defmodule PhoenixKitInstagram.Migrations do
   @spec down(keyword()) :: :ok
   def down(opts \\ []) do
     opts = with_defaults(opts, 0)
+    flush()
     installed = read_version(repo(), opts.escaped_prefix)
 
     # Only ever downwards, and the stamp is the version actually reached.

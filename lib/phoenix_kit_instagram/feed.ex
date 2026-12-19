@@ -154,6 +154,9 @@ defmodule PhoenixKitInstagram.Feed do
       {:owner_ref, refs}, q when is_list(refs) ->
         where(q, [_m, _p, a], a.owner_ref in ^refs)
 
+      {:owner_ref, nil}, q ->
+        where(q, [_m, _p, a], is_nil(a.owner_ref))
+
       {:owner_ref, ref}, q ->
         where(q, [_m, _p, a], a.owner_ref == ^ref)
 

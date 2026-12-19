@@ -174,8 +174,18 @@ defmodule PhoenixKitInstagram.MediaStore do
     :ok
   end
 
-  defp put_in_folder(%{folder_uuid: nil} = file, folder_uuid),
-    do: Storage.move_file_to_folder(file.uuid, folder_uuid)
+  # Homed only if still homeless: two visits storing the same bytes at once
+  # would otherwise move it from one account's folder to the other's. The
+  # one that loses gets a link instead.
+  defp put_in_folder(%{folder_uuid: nil} = file, folder_uuid) do
+    {n, _} =
+      PhoenixKit.RepoHelper.repo().update_all(
+        from(f in Storage.File, where: f.uuid == ^file.uuid and is_nil(f.folder_uuid)),
+        set: [folder_uuid: folder_uuid, updated_at: DateTime.utc_now()]
+      )
+
+    if n == 0, do: Storage.create_folder_link(folder_uuid, file.uuid), else: :ok
+  end
 
   defp put_in_folder(%{folder_uuid: folder_uuid}, folder_uuid), do: :ok
 

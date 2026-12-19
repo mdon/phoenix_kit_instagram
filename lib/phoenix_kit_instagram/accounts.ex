@@ -220,6 +220,17 @@ defmodule PhoenixKitInstagram.Accounts do
           log("instagram.account_added", account, opts[:actor_uuid])
           Events.account_changed(account)
         end)
+        |> case do
+          # Followed by someone else a moment ago: that row.
+          {:error, %Ecto.Changeset{errors: [username: {_, [{:constraint, :unique} | _]}]}} = err ->
+            case get_by_username(username) do
+              %Account{} = account -> maybe_set_owner(account, opts[:owner_ref])
+              nil -> err
+            end
+
+          other ->
+            other
+        end
     end
   end
 
