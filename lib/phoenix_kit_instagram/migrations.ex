@@ -19,7 +19,7 @@ defmodule PhoenixKitInstagram.Migrations do
 
   alias PhoenixKit.Migrations.Postgres.Helpers
 
-  @current_version 2
+  @current_version 3
   @default_prefix "public"
   @version_table "phoenix_kit_instagram_accounts"
 
@@ -243,6 +243,91 @@ defmodule PhoenixKitInstagram.Migrations do
     create_if_not_exists(
       index(:phoenix_kit_instagram_fetches, [:account_uuid, :started_at], prefix: prefix)
     )
+  end
+
+  # V3: profile details and per-account options on accounts; engagement,
+  # location, people and the raw answer on posts; a daily row of follower
+  # numbers per account.
+  defp step(3, :up, prefix) do
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      add_if_not_exists(:biography, :text)
+      add_if_not_exists(:external_url, :text)
+      add_if_not_exists(:is_verified, :boolean, null: false, default: false)
+      add_if_not_exists(:category, :string)
+      add_if_not_exists(:follower_count, :integer)
+      add_if_not_exists(:following_count, :integer)
+      add_if_not_exists(:posts_count, :integer)
+      # Per-account options; nil = the module setting.
+      add_if_not_exists(:kinds, :string)
+      add_if_not_exists(:interval_hours, :integer)
+      add_if_not_exists(:store_files, :boolean, null: false, default: true)
+      # Who paused it: "staff" or "owner" (the host app, e.g. a profile unpublished).
+      add_if_not_exists(:paused_by, :string)
+    end
+
+    alter table(:phoenix_kit_instagram_posts, prefix: prefix) do
+      add_if_not_exists(:like_count, :integer)
+      add_if_not_exists(:comment_count, :integer)
+      add_if_not_exists(:view_count, :integer)
+      add_if_not_exists(:location_name, :string)
+      add_if_not_exists(:location_lat, :float)
+      add_if_not_exists(:location_lng, :float)
+      add_if_not_exists(:mentions, {:array, :string}, null: false, default: [])
+      add_if_not_exists(:hashtags, {:array, :string}, null: false, default: [])
+      add_if_not_exists(:tagged, {:array, :string}, null: false, default: [])
+      add_if_not_exists(:coauthors, {:array, :string}, null: false, default: [])
+      add_if_not_exists(:raw, :map)
+      add_if_not_exists(:metrics_at, :utc_datetime)
+    end
+
+    create_if_not_exists(
+      index(:phoenix_kit_instagram_posts, [:hashtags], using: "GIN", prefix: prefix)
+    )
+
+    create_if_not_exists(
+      index(:phoenix_kit_instagram_posts, [:mentions], using: "GIN", prefix: prefix)
+    )
+
+    create_if_not_exists table(:phoenix_kit_instagram_account_stats,
+                           primary_key: false,
+                           prefix: prefix
+                         ) do
+      add(
+        :account_uuid,
+        references(:phoenix_kit_instagram_accounts,
+          column: :uuid,
+          type: :uuid,
+          on_delete: :delete_all,
+          prefix: prefix
+        ),
+        null: false
+      )
+
+      add(:on, :date, null: false)
+      add(:follower_count, :integer)
+      add(:following_count, :integer)
+      add(:posts_count, :integer)
+    end
+
+    create_if_not_exists(
+      unique_index(:phoenix_kit_instagram_account_stats, [:account_uuid, :on], prefix: prefix)
+    )
+  end
+
+  defp step(3, :down, prefix) do
+    drop_if_exists(table(:phoenix_kit_instagram_account_stats, prefix: prefix))
+
+    alter table(:phoenix_kit_instagram_posts, prefix: prefix) do
+      for c <- ~w(like_count comment_count view_count location_name location_lat location_lng
+                  mentions hashtags tagged coauthors raw metrics_at)a,
+          do: remove_if_exists(c, :string)
+    end
+
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      for c <- ~w(biography external_url is_verified category follower_count following_count
+                  posts_count kinds interval_hours store_files paused_by)a,
+          do: remove_if_exists(c, :string)
+    end
   end
 
   # V2: each account's folder in the Instagram media library.

@@ -90,6 +90,39 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4Test do
     assert {:error, :rate_limited, 1} = SocialApi4.fetch_posts(@conn, "1", nil)
 
     stub(fn conn -> Req.Test.json(conn, %{"detail" => "User not found"}) end)
-    assert {:error, {:provider, "User not found"}, 1} = SocialApi4.fetch_profile(@conn, "x")
+    assert {:error, :not_found, 1} = SocialApi4.fetch_profile(@conn, "x")
+
+    stub(fn conn -> Req.Test.json(conn, %{"detail" => "Something else went wrong"}) end)
+
+    assert {:error, {:provider, "Something else went wrong"}, 1} =
+             SocialApi4.fetch_profile(@conn, "x")
+
+    stub(fn conn -> conn |> Plug.Conn.put_status(404) |> Req.Test.json(%{}) end)
+    assert {:error, :not_found, 1} = SocialApi4.fetch_posts(@conn, "1", nil)
+  end
+
+  test "profile details, engagement, location and people are read when present" do
+    stub(fn conn -> Req.Test.json(conn, fixture("info")) end)
+    {:ok, profile, 1} = SocialApi4.fetch_profile(@conn, "example.artist")
+    assert profile.follower_count == 12_345
+    assert profile.following_count == 321
+    assert profile.posts_count == 456
+    assert profile.is_verified
+    assert profile.biography == "Photographer. Paris / NYC"
+    assert profile.external_url == "https://example.com"
+
+    stub(fn conn -> Req.Test.json(conn, fixture("posts")) end)
+    {:ok, %{posts: [photo, video, carousel]}, 1} = SocialApi4.fetch_posts(@conn, "111", nil)
+    assert photo.like_count == 1200
+    assert photo.comment_count == 34
+    assert photo.location_name == "Paris, France"
+    assert photo.location_lat == 48.8566
+    assert photo.tagged == ["model.one", "stylist.two"]
+    assert photo.coauthors == ["brand.official"]
+    assert photo.raw["code"] == "PHOTO01"
+    assert video.view_count == 98_000
+    assert video.tagged == []
+    # a carousel gathers the people tagged on its frames
+    assert carousel.tagged == ["frame.person"]
   end
 end

@@ -1,10 +1,13 @@
 defmodule PhoenixKitInstagram.Web.AccountLive do
-  @moduledoc "One account: its details, its stored media and its recent visits."
+  @moduledoc """
+  One account: its profile (with follower numbers over time), its own
+  options, its stored media and its recent visits.
+  """
   use PhoenixKitWeb, :live_view
 
   import PhoenixKitInstagram.Web.Helpers
 
-  alias PhoenixKitInstagram.{Accounts, Events, MediaStore}
+  alias PhoenixKitInstagram.{Accounts, Config, Events, Feed, MediaStore}
   alias PhoenixKitInstagram.Workers.Visit
 
   @impl true
@@ -39,6 +42,8 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
       account: account,
       media: Accounts.media(account.uuid, socket.assigns[:page] || 1),
       fetches: Accounts.recent_fetches(account.uuid, 15),
+      history: Accounts.follower_history(account.uuid, 90),
+      options_form: options_form(account),
       owners: PhoenixKitInstagram.Config.owner_labels([account.owner_ref])
     )
   end
@@ -55,6 +60,33 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
       {:noreply, put_flash(socket, :info, "Queued for a visit.")}
     else
       _ -> {:noreply, put_flash(socket, :error, "Could not queue it.")}
+    end
+  end
+
+  def handle_event("save_options", %{"options" => params}, socket) do
+    if manage?(socket) do
+      params = Map.put_new(params, "kinds", [])
+      kinds = Enum.filter(params["kinds"], &(&1 != ""))
+
+      attrs = %{
+        "kinds" => if(params["kinds_mode"] == "own", do: kinds, else: nil),
+        "interval_hours" => params["interval_hours"],
+        "store_files" => params["store_files"] == "true"
+      }
+
+      case Accounts.update_options(
+             socket.assigns.account,
+             attrs,
+             PhoenixKitWeb.Actor.uuid(socket)
+           ) do
+        {:ok, account} ->
+          {:noreply, socket |> put_flash(:info, "Options saved.") |> load(account)}
+
+        {:error, _} ->
+          {:noreply, put_flash(socket, :error, "Could not save the options.")}
+      end
+    else
+      {:noreply, socket}
     end
   end
 
@@ -110,6 +142,46 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
 
   defp page_path(account, page), do: account_path(account) <> "?page=#{page}"
 
+  defp options_form(account) do
+    to_form(
+      %{
+        "kinds_mode" => if(account.kinds in [nil, ""], do: "default", else: "own"),
+        "kinds" => Accounts.kinds_for(account),
+        "interval_hours" => account.interval_hours && to_string(account.interval_hours),
+        "store_files" => account.store_files != false
+      },
+      as: :options
+    )
+  end
+
+  defp post_title(m) do
+    numbers =
+      [
+        m.post.like_count && "#{m.post.like_count} likes",
+        m.post.comment_count && "#{m.post.comment_count} comments",
+        m.post.view_count && "#{m.post.view_count} views"
+      ]
+      |> Enum.filter(& &1)
+      |> Enum.join(" · ")
+
+    [m.alt_text || m.post.caption, numbers] |> Enum.reject(&(&1 in [nil, ""])) |> Enum.join("\n")
+  end
+
+  # First, lowest, highest and latest of the last 90 days.
+  defp history_summary([]), do: nil
+
+  defp history_summary(history) do
+    counts = history |> Enum.map(&elem(&1, 1)) |> Enum.reject(&is_nil/1)
+
+    if counts == [] do
+      nil
+    else
+      {first_day, first} = Enum.find(history, fn {_, c} -> c end)
+      {_last_day, last} = history |> Enum.reverse() |> Enum.find(fn {_, c} -> c end)
+      %{since: first_day, first: first, last: last, change: last - first, days: length(counts)}
+    end
+  end
+
   @impl true
   def render(assigns) do
     assigns = assign(assigns, manage: manage?(assigns))
@@ -135,7 +207,27 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
               <span :if={@account.is_private} class="badge badge-sm badge-ghost ml-1">private</span>
             </dd>
             <dt class="text-base-content/60">Name</dt>
-            <dd>{@account.full_name || "—"}</dd>
+            <dd>
+              {@account.full_name || "—"}
+              <span :if={@account.is_verified} class="badge badge-sm badge-info ml-1">verified</span>
+              <span :if={@account.category} class="text-base-content/60 ml-1">· {@account.category}</span>
+            </dd>
+            <dt :if={@account.biography} class="text-base-content/60">Bio</dt>
+            <dd :if={@account.biography} class="whitespace-pre-line">{@account.biography}</dd>
+            <dt :if={@account.external_url} class="text-base-content/60">Link</dt>
+            <dd :if={@account.external_url} class="break-all">
+              <a href={@account.external_url} target="_blank" rel="noopener nofollow" class="link">{@account.external_url}</a>
+            </dd>
+            <dt class="text-base-content/60">Followers</dt>
+            <dd>
+              {compact(@account.follower_count)}
+              <span class="text-base-content/60">
+                · following {compact(@account.following_count)} · {compact(@account.posts_count)} posts
+              </span>
+              <span :if={s = history_summary(@history)} class="block text-xs text-base-content/60">
+                {if s.change >= 0, do: "+", else: ""}{s.change} since {Calendar.strftime(s.since, "%d %b")} ({s.days} days recorded)
+              </span>
+            </dd>
             <dt class="text-base-content/60">Owner</dt>
             <dd><.owner ref={@account.owner_ref} owners={@owners} /></dd>
             <dt class="text-base-content/60">Status</dt>
@@ -150,7 +242,15 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
             <dt class="text-base-content/60">Last good visit</dt>
             <dd>{relative(@account.last_success_at)}</dd>
             <dt class="text-base-content/60">Next visit</dt>
-            <dd>{if @account.status == "paused", do: "paused", else: relative(@account.next_check_at)}</dd>
+            <dd>
+              {cond do
+                @account.status == "paused" and @account.paused_by == "owner" ->
+                  "paused: its owner is unpublished or uses another handle"
+                @account.status == "paused" -> "paused by staff"
+                @account.status == "gone" -> "not visited: Instagram says it no longer exists (resume to try again)"
+                true -> relative(@account.next_check_at)
+              end}
+            </dd>
             <dt :if={@account.last_error} class="text-base-content/60">Last error</dt>
             <dd :if={@account.last_error} class="text-error text-xs break-all">{@account.last_error}</dd>
             <dt :if={@account.folder_uuid} class="text-base-content/60">Files</dt>
@@ -187,16 +287,61 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
         </div>
       </.form_section>
 
+      <.form_section :if={@manage} title="Options for this account" icon="hero-adjustments-horizontal">
+        <.form for={@options_form} id="instagram-account-options" phx-submit="save_options" class="space-y-4">
+          <div>
+            <span class="block text-sm font-medium text-base-content/70 mb-2">What is stored</span>
+            <div class="flex flex-wrap items-center gap-4 text-sm">
+              <label class="label cursor-pointer gap-2">
+                <input type="radio" name="options[kinds_mode]" value="default" class="radio radio-sm" checked={@options_form[:kinds_mode].value == "default"} />
+                As in the settings ({Enum.join(Config.fetch_kinds(), ", ")})
+              </label>
+              <label class="label cursor-pointer gap-2">
+                <input type="radio" name="options[kinds_mode]" value="own" class="radio radio-sm" checked={@options_form[:kinds_mode].value == "own"} />
+                Only:
+              </label>
+              <input type="hidden" name="options[kinds][]" value="" />
+              <label :for={k <- ~w(photo video carousel)} class="label cursor-pointer gap-1">
+                <input type="checkbox" name="options[kinds][]" value={k} class="checkbox checkbox-sm" checked={k in @options_form[:kinds].value} />
+                {k}s
+              </label>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-end gap-6">
+            <label class="block">
+              <span class="block text-sm font-medium text-base-content/70 mb-2">Hours between visits</span>
+              <input
+                type="number"
+                min="1"
+                max="720"
+                name="options[interval_hours]"
+                value={@options_form[:interval_hours].value}
+                placeholder={"#{Config.check_interval_hours()} (settings)"}
+                class="input input-sm w-40"
+              />
+            </label>
+            <label class="label cursor-pointer gap-2 text-sm">
+              <input type="hidden" name="options[store_files]" value="false" />
+              <input type="checkbox" name="options[store_files]" value="true" class="checkbox checkbox-sm" checked={@options_form[:store_files].value} />
+              Download files (off: keep posts, captions and numbers only)
+            </label>
+          </div>
+          <div class="flex justify-end">
+            <button type="submit" class="btn btn-primary btn-sm">Save options</button>
+          </div>
+        </.form>
+      </.form_section>
+
       <.form_section title={"Media (#{@media.total})"} icon="hero-photo">
         <p :if={@media.entries == []} class="text-sm text-base-content/60">Nothing stored yet.</p>
         <div class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2">
           <a
             :for={m <- @media.entries}
-            href={"https://www.instagram.com/p/#{m.post.shortcode}/"}
+            href={Feed.permalink(m.post)}
             target="_blank"
             rel="noopener"
             class="relative block aspect-square bg-base-200 rounded overflow-hidden"
-            title={m.alt_text || m.post.caption}
+            title={post_title(m)}
           >
             <img :if={thumb(m)} src={thumb(m)} class="w-full h-full object-cover" loading="lazy" alt={m.alt_text || ""} />
             <span :if={m.kind == "video"} class="absolute top-1 right-1 badge badge-xs badge-neutral">video</span>

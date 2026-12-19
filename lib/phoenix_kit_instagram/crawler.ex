@@ -9,18 +9,34 @@ defmodule PhoenixKitInstagram.Crawler do
 
   Every visit is written to the fetch log with the API calls it used, and the
   daily call budget is checked before a visit starts.
+
+  A private account's posts can't be read: its profile is still refreshed,
+  and it is looked at again after `private_recheck_days`. Trouble that is not
+  the account's fault (key refused, rate limit) holds the whole crawler
+  (`PhoenixKitInstagram.Hold`) instead of counting against the account.
   """
 
   require Logger
 
-  alias PhoenixKitInstagram.{Accounts, Config, Connection, Events, Importer, MediaStore}
+  alias PhoenixKitInstagram.{
+    Accounts,
+    Alerts,
+    Config,
+    Connection,
+    Events,
+    Hold,
+    Importer,
+    MediaStore
+  }
+
   alias PhoenixKitInstagram.Schemas.Account
 
   @doc "Visits `account`. Answers `{:ok, summary}` or `{:error, reason}`."
   def visit(%Account{} = account) do
     started = DateTime.utc_now()
 
-    with :ok <- check_budget(),
+    with :ok <- check_hold(),
+         :ok <- check_budget(),
          {:ok, provider, conn} <- Connection.fetch() do
       try do
         do_visit(account, provider, conn, started)
@@ -45,28 +61,45 @@ defmodule PhoenixKitInstagram.Crawler do
     {result, calls} =
       with {:ok, profile, c1} <-
              provider.fetch_profile(conn, account.instagram_id || account.username),
-           {:ok, posts, c2} <- collect_posts(provider, conn, profile.instagram_id) do
-        {{:ok, profile, posts}, c1 + c2}
+           {:ok, posts, known, c2} <- posts_of(profile, provider, conn) do
+        {{:ok, profile, posts, known}, c1 + c2}
       else
         {:error, reason, calls} -> {{:error, reason}, calls}
       end
 
     case result do
-      {:ok, profile, posts} ->
+      {:ok, profile, posts, known} ->
         {new_posts, media_uuids, errors} = Importer.import_posts(account, posts)
+        Importer.update_metrics(known)
         picture = maybe_store_picture(account, profile)
         old_picture = account.profile_picture_file_uuid
 
         {:ok, account} =
           Accounts.record_success(
             account,
-            Map.merge(picture, %{
+            picture
+            |> Map.merge(%{
               instagram_id: profile.instagram_id,
               full_name: profile.full_name,
               is_private: profile.is_private,
               username: profile.username || account.username
             })
+            |> Map.merge(
+              profile
+              |> Map.take([
+                :biography,
+                :external_url,
+                :is_verified,
+                :category,
+                :follower_count,
+                :following_count,
+                :posts_count
+              ])
+              |> Map.reject(fn {_, v} -> is_nil(v) end)
+            )
           )
+
+        Accounts.record_stats(account, profile)
 
         # The old picture goes once no row points at it any more.
         if old_picture && old_picture != account.profile_picture_file_uuid,
@@ -90,36 +123,51 @@ defmodule PhoenixKitInstagram.Crawler do
          %{new_posts: new_posts, new_media: length(media_uuids), calls: calls, errors: errors}}
 
       {:error, reason} ->
-        Accounts.record_failure(account, reason)
-        log(account, "account", started, "error", 0, 0, calls, inspect(reason))
+        if Hold.crawler_wide?(reason) do
+          until = Hold.hold(reason)
+          Accounts.postpone(account, until)
+          log(account, "account", started, "held", 0, 0, calls, inspect(reason))
+        else
+          Accounts.record_failure(account, reason)
+          log(account, "account", started, "error", 0, 0, calls, inspect(reason))
+        end
+
         {:error, reason}
     end
   end
 
+  # A private account shows no posts: nothing to page through.
+  defp posts_of(%{is_private: true}, _provider, _conn), do: {:ok, [], [], 0}
+
+  defp posts_of(profile, provider, conn), do: collect_posts(provider, conn, profile.instagram_id)
+
   # Newest first; stop at the first page that holds a post already stored.
+  # Answers the new posts and the known ones met on the way (their likes and
+  # comments are refreshed).
   defp collect_posts(provider, conn, instagram_id) do
-    Enum.reduce_while(1..Config.max_pages(), {[], nil, 0}, fn _page, {acc, cursor, calls} ->
+    Enum.reduce_while(1..Config.max_pages(), {[], [], nil, 0}, fn _page,
+                                                                  {acc, known, cursor, calls} ->
       case provider.fetch_posts(conn, instagram_id, cursor) do
         {:ok, %{posts: posts, next_cursor: next}, c} ->
-          new = Enum.reject(posts, &Importer.known?/1)
+          {seen, new} = Enum.split_with(posts, &Importer.known?/1)
           acc = acc ++ new
-          met_known? = length(new) < length(posts)
+          known = known ++ seen
 
-          if met_known? or is_nil(next) or posts == [],
-            do: {:halt, {acc, nil, calls + c}},
-            else: {:cont, {acc, next, calls + c}}
+          if seen != [] or is_nil(next) or posts == [],
+            do: {:halt, {acc, known, nil, calls + c}},
+            else: {:cont, {acc, known, next, calls + c}}
 
-        {:error, reason, c} when acc == [] ->
+        {:error, reason, c} when acc == [] and known == [] ->
           {:halt, {:error, reason, calls + c}}
 
         # A later page failing still keeps what the earlier pages gave.
         {:error, _reason, c} ->
-          {:halt, {acc, nil, calls + c}}
+          {:halt, {acc, known, nil, calls + c}}
       end
     end)
     |> case do
       {:error, reason, calls} -> {:error, reason, calls}
-      {posts, _cursor, calls} -> {:ok, posts, calls}
+      {posts, known, _cursor, calls} -> {:ok, posts, known, calls}
     end
   end
 
@@ -151,19 +199,56 @@ defmodule PhoenixKitInstagram.Crawler do
   defp maybe_store_picture(_account, _profile), do: %{}
 
   @doc """
-  Fetches one post by its URL or shortcode. The post's account must already be
-  followed (as in production). Answers `{:ok, account, new_media_uuids}`.
+  Fetches what a URL points at:
+
+    * a post or reel URL (or a bare shortcode): that post. Its account must be
+      followed, unless `follow: true`, which follows it first. Answers
+      `{:ok, account, new_media_uuids}`.
+    * a profile URL of a followed account: a visit to it now. Answers
+      `{:ok, account, :visit_queued}`.
   """
-  def fetch_post(url_or_code) do
+  def fetch_post(url_or_code, opts \\ []) do
+    case profile_username(url_or_code) do
+      nil -> fetch_one_post(url_or_code, opts)
+      username -> visit_now(username)
+    end
+  end
+
+  defp visit_now(username) do
+    case Accounts.get_by_username(username) do
+      nil ->
+        {:error, {:not_followed, username}}
+
+      account ->
+        {:ok, account} = Accounts.make_due(account)
+        PhoenixKitInstagram.Workers.Visit.new_for(account.uuid) |> Oban.insert()
+        {:ok, account, :visit_queued}
+    end
+  end
+
+  @doc "The username in a profile URL (`instagram.com/name/`), or nil for anything else."
+  def profile_username(input) do
+    case Regex.run(~r"instagram\.com/([A-Za-z0-9._]{1,30})/?(?:\?.*)?$", String.trim(input)) do
+      [_, name] when name not in ["p", "reel", "reels", "tv", "stories", "explore"] -> name
+      _ -> nil
+    end
+  end
+
+  defp fetch_one_post(url_or_code, opts) do
     started = DateTime.utc_now()
     code = shortcode(url_or_code)
 
-    with :ok <- check_budget(),
+    with :ok <- check_hold(),
+         :ok <- check_budget(),
          {:ok, provider, conn} <- Connection.fetch() do
       case provider.fetch_post(conn, code) do
         {:ok, post, profile, calls} ->
-          case Accounts.get_by_instagram_id(profile.instagram_id) ||
-                 Accounts.get_by_username(profile.username) do
+          followed =
+            Accounts.get_by_instagram_id(profile.instagram_id) ||
+              Accounts.get_by_username(profile.username) ||
+              if(opts[:follow], do: follow_for_post(profile, opts))
+
+          case followed do
             nil ->
               log(
                 nil,
@@ -223,12 +308,24 @@ defmodule PhoenixKitInstagram.Crawler do
     end
   end
 
+  defp follow_for_post(profile, opts) do
+    case Accounts.track(profile.username, actor_uuid: opts[:actor_uuid]) do
+      {:ok, account} -> account
+      _ -> nil
+    end
+  end
+
+  defp check_hold, do: if(Hold.held?(), do: {:error, :held}, else: :ok)
+
   defp check_budget do
     budget = Config.daily_call_budget()
 
-    if budget > 0 and Accounts.calls_today() >= budget,
-      do: {:error, :daily_budget_spent},
-      else: :ok
+    if budget > 0 and Accounts.calls_today() >= budget do
+      Alerts.budget_spent(budget)
+      {:error, :daily_budget_spent}
+    else
+      :ok
+    end
   end
 
   defp log(

@@ -25,6 +25,17 @@ defmodule PhoenixKitInstagram.Schemas.Account do
     field(:last_error, :string)
     field(:media_count, :integer, default: 0)
     field(:folder_uuid, UUIDv7)
+    field(:biography, :string)
+    field(:external_url, :string)
+    field(:is_verified, :boolean, default: false)
+    field(:category, :string)
+    field(:follower_count, :integer)
+    field(:following_count, :integer)
+    field(:posts_count, :integer)
+    field(:kinds, :string)
+    field(:interval_hours, :integer)
+    field(:store_files, :boolean, default: true)
+    field(:paused_by, :string)
 
     timestamps(type: :utc_datetime)
   end
@@ -69,7 +80,18 @@ defmodule PhoenixKitInstagram.Schemas.Account do
       :failure_count,
       :last_error,
       :media_count,
-      :folder_uuid
+      :folder_uuid,
+      :biography,
+      :external_url,
+      :is_verified,
+      :category,
+      :follower_count,
+      :following_count,
+      :posts_count,
+      :kinds,
+      :interval_hours,
+      :store_files,
+      :paused_by
     ])
     |> update_change(:username, &normalize_username/1)
     |> validate_inclusion(:status, @statuses)

@@ -11,7 +11,7 @@ defmodule PhoenixKitInstagram.Importer do
   import Ecto.Query
   require Logger
 
-  alias PhoenixKitInstagram.{Config, MediaStore}
+  alias PhoenixKitInstagram.{Accounts, MediaStore}
   alias PhoenixKitInstagram.Schemas.{Account, Media, Post}
 
   defp repo, do: PhoenixKit.RepoHelper.repo()
@@ -34,10 +34,11 @@ defmodule PhoenixKitInstagram.Importer do
 
   @doc """
   Imports `posts` for `account`. Answers `{new_posts, [new media uuids], [errors]}`.
-  Posts of a kind switched off in the settings are left out.
+  Posts of a kind switched off (for this account, or in the settings) are
+  left out.
   """
   def import_posts(%Account{} = account, posts) do
-    kinds = Config.fetch_kinds()
+    kinds = Accounts.kinds_for(account)
 
     posts
     |> Enum.filter(&(Atom.to_string(&1.kind) in kinds))
@@ -109,22 +110,116 @@ defmodule PhoenixKitInstagram.Importer do
     end
   end
 
+  @doc """
+  Refreshes likes, comments and views of posts already stored (a visit reads
+  them again on the pages it fetches anyway), and the caption's mentions and
+  hashtags. Answers how many were updated.
+  """
+  def update_metrics(posts) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    Enum.count(posts, fn post ->
+      metrics = metrics(post)
+
+      if Enum.any?(metrics, fn {_, v} -> is_integer(v) end) or is_binary(post.caption) do
+        {n, _} =
+          repo().update_all(
+            from(p in Post, where: p.instagram_id == ^post.instagram_id),
+            set:
+              metrics
+              |> Map.merge(%{
+                metrics_at: now,
+                mentions: mentions(post.caption),
+                hashtags: hashtags(post.caption)
+              })
+              |> Enum.to_list()
+          )
+
+        n > 0
+      else
+        false
+      end
+    end)
+  end
+
+  defp metrics(post) do
+    %{
+      like_count: Map.get(post, :like_count),
+      comment_count: Map.get(post, :comment_count),
+      view_count: Map.get(post, :view_count)
+    }
+  end
+
+  @mention ~r/(?<![\w.])@([A-Za-z0-9._]{1,30})/u
+  @hashtag ~r/(?<![\w&])#([\p{L}\p{N}_]{1,100})/u
+
+  @doc "The @usernames in a caption, lower case, in order, without repeats."
+  def mentions(nil), do: []
+
+  def mentions(text) do
+    @mention
+    |> Regex.scan(text, capture: :all_but_first)
+    |> Enum.map(fn [m] -> m |> String.trim_trailing(".") |> String.downcase() end)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+  end
+
+  @doc "The #hashtags in a caption, lower case, in order, without repeats."
+  def hashtags(nil), do: []
+
+  def hashtags(text) do
+    @hashtag
+    |> Regex.scan(text, capture: :all_but_first)
+    |> Enum.map(fn [h] -> String.downcase(h) end)
+    |> Enum.uniq()
+  end
+
   defp insert_post!(account, post) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
     %Post{}
-    |> Post.changeset(%{
-      account_uuid: account.uuid,
-      instagram_id: post.instagram_id,
-      shortcode: post.shortcode,
-      kind: Atom.to_string(post.kind),
-      taken_at: post.taken_at,
-      caption: post.caption,
-      frames_expected: post.frames_expected
-    })
+    |> Post.changeset(
+      Map.merge(metrics(post), %{
+        account_uuid: account.uuid,
+        instagram_id: post.instagram_id,
+        shortcode: post.shortcode,
+        kind: Atom.to_string(post.kind),
+        taken_at: post.taken_at,
+        caption: post.caption,
+        frames_expected: post.frames_expected,
+        location_name: Map.get(post, :location_name),
+        location_lat: Map.get(post, :location_lat),
+        location_lng: Map.get(post, :location_lng),
+        mentions: mentions(post.caption),
+        hashtags: hashtags(post.caption),
+        tagged: Map.get(post, :tagged) || [],
+        coauthors: Map.get(post, :coauthors) || [],
+        raw: Map.get(post, :raw),
+        metrics_at: now
+      })
+    )
     |> repo().insert!(
       on_conflict: {:replace, [:updated_at]},
       conflict_target: :instagram_id,
       returning: true
     )
+  end
+
+  # An account set to keep no files: the frame's details only.
+  defp store_frame(%Account{store_files: false}, post, frame, position) do
+    {:ok,
+     %{
+       instagram_id: frame.instagram_id,
+       position: position,
+       kind: Atom.to_string(frame.kind),
+       taken_at: post.taken_at,
+       alt_text: frame.alt_text,
+       caption: frame.caption,
+       width: frame.width,
+       height: frame.height,
+       file_uuid: nil,
+       poster_file_uuid: nil
+     }}
   end
 
   defp store_frame(account, post, frame, position) do

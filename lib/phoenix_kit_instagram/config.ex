@@ -19,7 +19,9 @@ defmodule PhoenixKitInstagram.Config do
     "instagram_daily_call_budget" => "0",
     "instagram_fetch_kinds" => "photo,video,carousel",
     "instagram_uploader_uuid" => "",
-    "instagram_max_video_mb" => "300"
+    "instagram_max_video_mb" => "300",
+    "instagram_private_recheck_days" => "7",
+    "instagram_log_days" => "90"
   }
 
   @doc "Every setting this module keeps, with its default."
@@ -40,6 +42,12 @@ defmodule PhoenixKitInstagram.Config do
 
   @doc "API calls allowed per UTC day; 0 means no limit."
   def daily_call_budget, do: int("instagram_daily_call_budget", 0, 10_000_000)
+
+  @doc "Days between visits to a private account (its posts can't be read)."
+  def private_recheck_days, do: int("instagram_private_recheck_days", 1, 365)
+
+  @doc "Days the fetch log is kept."
+  def log_days, do: int("instagram_log_days", 7, 3650)
 
   def max_video_bytes, do: int("instagram_max_video_mb", 1, 4096) * 1_000_000
 

@@ -155,7 +155,11 @@ defmodule PhoenixKitInstagram do
 
   # Every 5 minutes, 10 accounts at a time: production's pace (~2,900 visits a day).
   @impl PhoenixKit.Module
-  def oban_crons, do: [{"*/5 * * * *", PhoenixKitInstagram.Workers.Scheduler}]
+  def oban_crons,
+    do: [
+      {"*/5 * * * *", PhoenixKitInstagram.Workers.Scheduler},
+      {"17 3 * * *", PhoenixKitInstagram.Workers.Pruner}
+    ]
 
   @impl PhoenixKit.Module
   def integration_providers, do: [Connection.integration_provider()]

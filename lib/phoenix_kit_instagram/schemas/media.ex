@@ -53,7 +53,7 @@ defmodule PhoenixKitInstagram.Schemas.Media do
       :file_uuid,
       :poster_file_uuid
     ])
-    |> validate_required([:post_uuid, :account_uuid, :instagram_id, :kind, :file_uuid])
+    |> validate_required([:post_uuid, :account_uuid, :instagram_id, :kind])
     |> validate_inclusion(:kind, ~w(photo video))
     |> unique_constraint(:instagram_id)
   end

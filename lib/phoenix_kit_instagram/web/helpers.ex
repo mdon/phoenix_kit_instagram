@@ -84,5 +84,14 @@ defmodule PhoenixKitInstagram.Web.Helpers do
   def error_text({:not_followed, name}), do: "@#{name} is not followed. Add the account first."
   def error_text(:unauthorized), do: "The API key was refused."
   def error_text(:rate_limited), do: "The API is rate-limiting; try again later."
+  def error_text(:held), do: "The crawler is paused for now (see Status); try again later."
+  def error_text(:not_found), do: "Instagram says this account or post doesn't exist."
   def error_text(other), do: "Failed: #{inspect(other)}"
+
+  @doc "12,345 → \"12.3k\"; nil → \"—\"."
+  def compact(nil), do: "—"
+  def compact(n) when n >= 1_000_000, do: "#{Float.round(n / 1_000_000, 1)}M"
+  def compact(n) when n >= 10_000, do: "#{round(n / 1000)}k"
+  def compact(n) when n >= 1000, do: "#{Float.round(n / 1000, 1)}k"
+  def compact(n), do: to_string(n)
 end

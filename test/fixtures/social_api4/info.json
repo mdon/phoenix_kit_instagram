@@ -1,3 +1,18 @@
-{"data": {"id": "111", "username": "example.artist", "full_name": "Example Artist", "is_private": false,
+{
+ "data": {
+  "id": "111",
+  "username": "example.artist",
+  "full_name": "Example Artist",
+  "is_private": false,
   "profile_pic_url": "https://scontent.example.cdninstagram.com/v/pic_s.jpg",
-  "profile_pic_url_hd": "https://scontent.example.cdninstagram.com/v/pic_hd.jpg", "profile_pic_id": "999_111"}}
+  "profile_pic_url_hd": "https://scontent.example.cdninstagram.com/v/pic_hd.jpg",
+  "profile_pic_id": "999_111",
+  "follower_count": 12345,
+  "following_count": 321,
+  "media_count": 456,
+  "is_verified": true,
+  "biography": "Photographer. Paris / NYC",
+  "external_url": "https://example.com",
+  "category": "Photographer"
+ }
+}

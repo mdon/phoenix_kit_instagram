@@ -19,6 +19,18 @@ defmodule PhoenixKitInstagram.Schemas.Post do
     field(:taken_at, :utc_datetime)
     field(:caption, :string)
     field(:frames_expected, :integer, default: 1)
+    field(:like_count, :integer)
+    field(:comment_count, :integer)
+    field(:view_count, :integer)
+    field(:location_name, :string)
+    field(:location_lat, :float)
+    field(:location_lng, :float)
+    field(:mentions, {:array, :string}, default: [])
+    field(:hashtags, {:array, :string}, default: [])
+    field(:tagged, {:array, :string}, default: [])
+    field(:coauthors, {:array, :string}, default: [])
+    field(:raw, :map)
+    field(:metrics_at, :utc_datetime)
 
     has_many(:media, PhoenixKitInstagram.Schemas.Media,
       foreign_key: :post_uuid,
@@ -37,7 +49,19 @@ defmodule PhoenixKitInstagram.Schemas.Post do
       :kind,
       :taken_at,
       :caption,
-      :frames_expected
+      :frames_expected,
+      :like_count,
+      :comment_count,
+      :view_count,
+      :location_name,
+      :location_lat,
+      :location_lng,
+      :mentions,
+      :hashtags,
+      :tagged,
+      :coauthors,
+      :raw,
+      :metrics_at
     ])
     |> validate_required([:account_uuid, :instagram_id, :kind])
     |> validate_inclusion(:kind, ~w(photo video carousel))

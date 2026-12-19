@@ -14,6 +14,15 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
   `pagination_token` back as `pagination_token`; that part has not been tried
   against the live API yet.
 
+  The answers are Instagram's own JSON, so the extra fields (follower counts,
+  likes, tagged people, location, co-authors) are read under Instagram's
+  names and are nil when an answer leaves them out. The whole item is kept as
+  `raw` on the post for anything not read yet.
+
+  Errors: a missing account answers `:not_found`; 401/403 `:unauthorized`
+  (key wrong or not subscribed); 429 `:rate_limited`. The plan's remaining
+  quota, when RapidAPI sends it, is noted for the Status page.
+
   Items are told apart by `product_type` as production does: `feed` is a
   photo, `clips` a video, `carousel_container` a carousel. A single post
   fetched by code is told apart by `media_format` (`image`, `video`).
@@ -27,7 +36,7 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
   def fetch_profile(conn, username_or_id) do
     case get(conn, "/v1/info", username_or_id_or_url: username_or_id) do
       {:ok, %{"data" => %{"id" => _} = data}} -> {:ok, profile(data), 1}
-      {:ok, %{"detail" => detail}} -> {:error, {:provider, detail}, 1}
+      {:ok, %{"detail" => detail}} -> {:error, provider_error(detail), 1}
       {:ok, _} -> {:error, :no_profile, 1}
       {:error, reason} -> {:error, reason, 1}
     end
@@ -44,7 +53,7 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
         {:ok, %{posts: Enum.flat_map(items, &feed_item/1), next_cursor: next_cursor(body)}, 1}
 
       {:ok, %{"detail" => detail}} ->
-        {:error, {:provider, detail}, 1}
+        {:error, provider_error(detail), 1}
 
       {:ok, _} ->
         {:error, :no_items, 1}
@@ -64,7 +73,7 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
         end
 
       {:ok, %{"detail" => detail}} ->
-        {:error, {:provider, detail}, 1}
+        {:error, provider_error(detail), 1}
 
       {:ok, _} ->
         {:error, :no_post, 1}
@@ -84,9 +93,25 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
       full_name: data["full_name"],
       is_private: data["is_private"] == true,
       profile_pic_url: data["profile_pic_url_hd"] || data["profile_pic_url"],
-      profile_pic_id: to_s(data["profile_pic_id"])
+      profile_pic_id: to_s(data["profile_pic_id"]),
+      biography: data["biography"],
+      external_url: data["external_url"],
+      is_verified: data["is_verified"] == true,
+      category: data["category"] || data["category_name"],
+      follower_count: to_int(data["follower_count"]),
+      following_count: to_int(data["following_count"]),
+      posts_count: to_int(data["media_count"])
     }
   end
+
+  @doc false
+  def provider_error(detail) when is_binary(detail) do
+    if detail =~ ~r/not found|does not exist|no user|user not/i,
+      do: :not_found,
+      else: {:provider, detail}
+  end
+
+  def provider_error(detail), do: {:provider, inspect(detail)}
 
   @doc false
   def feed_item(%{"product_type" => "feed"} = item), do: [single(item, :photo)]
@@ -101,7 +126,7 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
   defp single_item(_), do: []
 
   defp single(item, kind) do
-    %{
+    Map.merge(details(item), %{
       instagram_id: to_s(item["id"]),
       shortcode: item["code"],
       kind: kind,
@@ -109,8 +134,34 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
       caption: caption(item["caption"]),
       frames_expected: 1,
       frames: [frame(item, kind, nil)]
+    })
+  end
+
+  # What every post may carry beyond its pictures.
+  defp details(item) do
+    location = if is_map(item["location"]), do: item["location"], else: %{}
+
+    %{
+      like_count: to_int(item["like_count"]),
+      comment_count: to_int(item["comment_count"]),
+      view_count: to_int(item["play_count"] || item["view_count"] || item["video_view_count"]),
+      location_name: location["name"],
+      location_lat: to_float(location["lat"]),
+      location_lng: to_float(location["lng"]),
+      tagged: usernames(get_in(item, ["usertags", "in"]), ["user", "username"]),
+      coauthors: usernames(item["coauthor_producers"], ["username"]),
+      raw: item
     }
   end
+
+  defp usernames(list, path) when is_list(list) do
+    list
+    |> Enum.map(&(is_map(&1) && get_in(&1, path)))
+    |> Enum.filter(&is_binary/1)
+    |> Enum.uniq()
+  end
+
+  defp usernames(_list, _path), do: []
 
   # A carousel stays one post; its frames keep Instagram's order. A frame has
   # its own caption only when the author used "multiple captions".
@@ -120,8 +171,14 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
         frame(m, if(m["is_video"] == true, do: :video, else: :photo), caption(m["caption"]))
       end)
 
+    frame_tags =
+      Enum.flat_map(media, &usernames(get_in(&1, ["usertags", "in"]), ["user", "username"]))
+
     [
-      %{
+      item
+      |> details()
+      |> Map.update!(:tagged, &Enum.uniq(&1 ++ frame_tags))
+      |> Map.merge(%{
         instagram_id: to_s(item["id"]),
         shortcode: item["code"],
         kind: :carousel,
@@ -129,7 +186,7 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
         caption: caption(item["caption"]),
         frames_expected: max(to_int(item["carousel_media_count"]) || 0, length(frames)),
         frames: frames
-      }
+      })
     ]
   end
 
@@ -196,6 +253,17 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
 
   defp to_int(_), do: nil
 
+  defp to_float(n) when is_number(n), do: n / 1
+
+  defp to_float(s) when is_binary(s) do
+    case Float.parse(s) do
+      {f, _} -> f
+      :error -> nil
+    end
+  end
+
+  defp to_float(_), do: nil
+
   # ── HTTP ──────────────────────────────────────────────────────────────
 
   defp get(conn, path, params) do
@@ -210,12 +278,40 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
       |> Req.merge(Application.get_env(:phoenix_kit_instagram, :req_options, []))
 
     case Req.get(req, url: path, params: params) do
+      {:ok, %{status: status} = resp} when status in 200..499 ->
+        note_quota(resp)
+        answer({:ok, resp})
+
+      other ->
+        answer(other)
+    end
+  end
+
+  defp answer(result) do
+    case result do
       {:ok, %{status: 200, body: body}} when is_map(body) -> {:ok, body}
       {:ok, %{status: 200}} -> {:error, :bad_body}
       {:ok, %{status: 429}} -> {:error, :rate_limited}
       {:ok, %{status: status}} when status in [401, 403] -> {:error, :unauthorized}
+      {:ok, %{status: 404}} -> {:error, :not_found}
       {:ok, %{status: status}} -> {:error, {:http, status}}
       {:error, exception} -> {:error, {:transport, Exception.message(exception)}}
+    end
+  end
+
+  # RapidAPI sends the plan's quota on every answer.
+  defp note_quota(%{headers: headers}) do
+    remaining = header(headers, "x-ratelimit-requests-remaining")
+    limit = header(headers, "x-ratelimit-requests-limit")
+
+    if remaining, do: PhoenixKitInstagram.Quota.note(remaining, limit)
+  end
+
+  defp header(headers, name) do
+    case Map.get(headers, name) do
+      [v | _] -> to_int(v)
+      v when is_binary(v) -> to_int(v)
+      _ -> nil
     end
   end
 end

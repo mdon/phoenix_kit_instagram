@@ -8,7 +8,8 @@ defmodule PhoenixKitInstagram.Web.SettingsLive do
   alias PhoenixKitInstagram.{Config, Connection, MediaStore}
 
   @fields ~w(instagram_connection_uuid instagram_accounts_per_run instagram_check_interval_hours
-             instagram_max_pages instagram_daily_call_budget instagram_max_video_mb)
+             instagram_max_pages instagram_daily_call_budget instagram_max_video_mb
+             instagram_private_recheck_days instagram_log_days)
 
   @impl true
   def mount(_params, _session, socket) do
@@ -139,6 +140,20 @@ defmodule PhoenixKitInstagram.Web.SettingsLive do
                 id="instagram-video-mb"
                 value={@values["instagram_max_video_mb"]}
                 label="Largest video stored (MB)"
+              />
+              <.input
+                type="number"
+                name="instagram_private_recheck_days"
+                id="instagram-private-days"
+                value={@values["instagram_private_recheck_days"]}
+                label="Days between looks at a private account"
+              />
+              <.input
+                type="number"
+                name="instagram_log_days"
+                id="instagram-log-days"
+                value={@values["instagram_log_days"]}
+                label="Days the visit log is kept"
               />
             </div>
 
