@@ -13,13 +13,20 @@ defmodule PhoenixKitInstagram.Migrations do
 
     * `0` — not installed
     * `1` — accounts, posts, media and fetches
+    * `2` — each account's media folder
+    * `3` — profile details, per-account options, engagement, daily stats
+    * `4` — posts and media unique per account (a post two followed
+      accounts share is stored for both), resumable paging, bigger counters,
+      a feed index
+
+  Rolling back drops what the later versions added, data included.
   """
 
   use Ecto.Migration
 
   alias PhoenixKit.Migrations.Postgres.Helpers
 
-  @current_version 3
+  @current_version 4
   @default_prefix "public"
   @version_table "phoenix_kit_instagram_accounts"
 
@@ -34,10 +41,10 @@ defmodule PhoenixKitInstagram.Migrations do
     installed = read_version(repo(), opts.escaped_prefix)
 
     if installed < opts.version do
-      Enum.each((installed + 1)..opts.version, &step(&1, :up, opts.prefix))
+      Enum.each((installed + 1)..opts.version//1, &step(&1, :up, opts.prefix))
+      record_version(opts.prefix, opts.version)
     end
 
-    record_version(opts.prefix, max(installed, opts.version))
     :ok
   end
 
@@ -47,11 +54,12 @@ defmodule PhoenixKitInstagram.Migrations do
     opts = with_defaults(opts, 0)
     installed = read_version(repo(), opts.escaped_prefix)
 
+    # Only ever downwards, and the stamp is the version actually reached.
     if installed > opts.version do
       Enum.each(installed..(opts.version + 1)//-1, &step(&1, :down, opts.prefix))
+      if opts.version > 0, do: record_version(opts.prefix, opts.version)
     end
 
-    if opts.version > 0, do: record_version(opts.prefix, opts.version)
     :ok
   end
 
@@ -330,6 +338,73 @@ defmodule PhoenixKitInstagram.Migrations do
     end
   end
 
+  # V4: a post (or frame) is unique per account, not across all of them: a
+  # post two followed accounts share (a collab, a coauthor) belongs to both.
+  # Paging left unfinished is kept to resume. Engagement and follower counts
+  # outgrow a 32-bit integer on big accounts. A global feed index.
+  defp step(4, :up, prefix) do
+    for t <- [:phoenix_kit_instagram_posts, :phoenix_kit_instagram_media] do
+      drop_if_exists(index(t, [:instagram_id], prefix: prefix))
+
+      create_if_not_exists(
+        unique_index(t, [:account_uuid, :instagram_id],
+          prefix: prefix,
+          name: "#{t}_account_instagram_id_index"
+        )
+      )
+
+      create_if_not_exists(
+        index(t, [:instagram_id], prefix: prefix, name: "#{t}_instagram_id_lookup_index")
+      )
+    end
+
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      # Cursors of pages not reached yet, newest gap first.
+      add_if_not_exists(:backfill_cursors, {:array, :text}, null: false, default: [])
+      modify(:follower_count, :bigint)
+      modify(:following_count, :bigint)
+      modify(:posts_count, :bigint)
+    end
+
+    alter table(:phoenix_kit_instagram_posts, prefix: prefix) do
+      modify(:like_count, :bigint)
+      modify(:comment_count, :bigint)
+      modify(:view_count, :bigint)
+    end
+
+    alter table(:phoenix_kit_instagram_account_stats, prefix: prefix) do
+      modify(:follower_count, :bigint)
+      modify(:following_count, :bigint)
+      modify(:posts_count, :bigint)
+    end
+
+    execute("""
+    CREATE INDEX IF NOT EXISTS phoenix_kit_instagram_posts_feed_index
+    ON #{Helpers.qualify_table("phoenix_kit_instagram_posts", prefix)}
+    (taken_at DESC NULLS LAST, inserted_at DESC, uuid DESC)
+    """)
+  end
+
+  # Fails if a post is now stored for two accounts: those rows have to go
+  # first, by hand.
+  defp step(4, :down, prefix) do
+    execute("DROP INDEX IF EXISTS #{Helpers.qualify_table("phoenix_kit_instagram_posts_feed_index", prefix)}")
+
+    for t <- [:phoenix_kit_instagram_posts, :phoenix_kit_instagram_media] do
+      drop_if_exists(index(t, [:instagram_id], prefix: prefix, name: "#{t}_instagram_id_lookup_index"))
+
+      drop_if_exists(
+        index(t, [:account_uuid, :instagram_id], prefix: prefix, name: "#{t}_account_instagram_id_index")
+      )
+
+      create_if_not_exists(unique_index(t, [:instagram_id], prefix: prefix))
+    end
+
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      remove_if_exists(:backfill_cursors, {:array, :text})
+    end
+  end
+
   # V2: each account's folder in the Instagram media library.
   defp step(2, :up, prefix) do
     alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
@@ -359,8 +434,13 @@ defmodule PhoenixKitInstagram.Migrations do
   end
 
   defp with_defaults(opts, version) do
-    opts = Enum.into(opts, %{prefix: @default_prefix, version: version})
-    Map.put(opts, :escaped_prefix, String.replace(opts.prefix, "'", "''"))
+    opts = Map.new(opts)
+    prefix = opts[:prefix] || @default_prefix
+
+    opts
+    |> Map.put(:prefix, prefix)
+    |> Map.put_new(:version, version)
+    |> Map.put(:escaped_prefix, String.replace(prefix, "'", "''"))
   end
 
   # 0 when the table is absent; the comment's number when stamped; 1 for an

@@ -106,7 +106,9 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
 
   @doc false
   def provider_error(detail) when is_binary(detail) do
-    if detail =~ ~r/not found|does not exist|no user|user not/i,
+    # Only a plain "no such user": "user not authorized" and the like are
+    # not a reason to call an account gone.
+    if detail =~ ~r/\b(user|account|profile|username)\s+(was\s+)?not\s+found\b|does not exist|no user found|^not found$/i,
       do: :not_found,
       else: {:provider, detail}
   end
@@ -117,6 +119,11 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
   def feed_item(%{"product_type" => "feed"} = item), do: [single(item, :photo)]
   def feed_item(%{"product_type" => "clips"} = item), do: [single(item, :video)]
   def feed_item(%{"product_type" => "carousel_container"} = item), do: carousel(item)
+  # Older or other product types (igtv, …): by media_type (1 photo, 2 video,
+  # 8 carousel). Anything else (a story that slipped in, an ad) is left out.
+  def feed_item(%{"media_type" => 8} = item), do: carousel(item)
+  def feed_item(%{"media_type" => 2} = item), do: [single(item, :video)]
+  def feed_item(%{"media_type" => 1} = item), do: [single(item, :photo)]
   def feed_item(_), do: []
 
   # By code: carousel first (it reports media_format "album"), as production does.
@@ -150,8 +157,14 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
       location_lng: to_float(location["lng"]),
       tagged: usernames(get_in(item, ["usertags", "in"]), ["user", "username"]),
       coauthors: usernames(item["coauthor_producers"], ["username"]),
-      raw: item
+      raw: raw(item)
     }
+  end
+
+  # The whole answer is kept for what the module doesn't read yet, unless it
+  # is unusually large.
+  defp raw(item) do
+    if byte_size(:erlang.term_to_binary(item)) <= 200_000, do: item, else: nil
   end
 
   defp usernames(list, path) when is_list(list) do
@@ -184,13 +197,19 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
         kind: :carousel,
         taken_at: timestamp(item["taken_at"]),
         caption: caption(item["caption"]),
-        frames_expected: max(to_int(item["carousel_media_count"]) || 0, length(frames)),
+        # What was sent is what can be stored; a carousel announcing more
+        # frames than it sent would otherwise never count as complete.
+        frames_expected: length(frames),
         frames: frames
       })
     ]
   end
 
-  defp carousel(_), do: []
+  defp carousel(item) do
+    require Logger
+    Logger.info("[instagram] carousel #{item["code"]} came without its frames; left out")
+    []
+  end
 
   defp frame(m, :video, frame_caption) do
     %{
@@ -272,7 +291,10 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
         base_url: "https://" <> @host,
         headers: [{"x-rapidapi-host", @host}, {"x-rapidapi-key", conn["api_key"] || ""}],
         receive_timeout: 60_000,
-        retry: false
+        retry: false,
+        # The key travels in a custom header, which Req would carry to
+        # another host on a redirect: never follow one.
+        redirect: false
       )
       # Tests plug in `Req.Test` here; nothing is set in production.
       |> Req.merge(Application.get_env(:phoenix_kit_instagram, :req_options, []))

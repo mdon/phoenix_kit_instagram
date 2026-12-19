@@ -65,6 +65,6 @@ defmodule PhoenixKitInstagram.Schemas.Post do
     ])
     |> validate_required([:account_uuid, :instagram_id, :kind])
     |> validate_inclusion(:kind, ~w(photo video carousel))
-    |> unique_constraint(:instagram_id)
+    |> unique_constraint([:account_uuid, :instagram_id], name: :phoenix_kit_instagram_posts_account_instagram_id_index)
   end
 end

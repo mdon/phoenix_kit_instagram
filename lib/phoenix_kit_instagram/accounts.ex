@@ -41,7 +41,7 @@ defmodule PhoenixKitInstagram.Accounts do
   last good visit), `page`.
   """
   def list(params \\ %{}) do
-    page = max(String.to_integer(to_string(params["page"] || "1")), 1)
+    page = page_number(params["page"])
     query = filtered(params)
 
     total = repo().aggregate(query, :count)
@@ -59,6 +59,13 @@ defmodule PhoenixKitInstagram.Accounts do
       total: total,
       pages: max(div(total + @per_page - 1, @per_page), 1)
     }
+  end
+
+  defp page_number(p) do
+    case Integer.parse(to_string(p || "1")) do
+      {n, _} when n > 0 -> min(n, 100_000)
+      _ -> 1
+    end
   end
 
   @doc "The accounts matching `params` (as `list/1`), unpaged, for export."
@@ -79,7 +86,9 @@ defmodule PhoenixKitInstagram.Accounts do
   defp filter_owner(query, "none"),
     do: from(a in query, where: is_nil(a.owner_ref) or a.owner_ref == "")
 
-  defp filter_owner(query, kind), do: from(a in query, where: like(a.owner_ref, ^(kind <> ":%")))
+  # By the part before ":" (owner refs are "kind:id"), compared as text.
+  defp filter_owner(query, kind),
+    do: from(a in query, where: fragment("split_part(?, ':', 1)", a.owner_ref) == ^kind)
 
   defp filter_private(query, "1"), do: from(a in query, where: a.is_private)
   defp filter_private(query, _), do: query
@@ -136,25 +145,48 @@ defmodule PhoenixKitInstagram.Accounts do
   @doc "Active accounts whose last good visit is older than 1, 2 and 3 days (or never)."
   def stale_counts do
     now = DateTime.utc_now()
+    [d1, d2, d3] = for d <- [1, 2, 3], do: DateTime.add(now, -d * 86_400)
 
-    for days <- [1, 2, 3], into: %{} do
-      since = DateTime.add(now, -days * 86_400)
+    stale = fn since -> dynamic([a], is_nil(a.last_success_at) or a.last_success_at < ^since) end
 
-      n =
-        repo().aggregate(
-          from(a in Account,
-            where: a.status == "active",
-            where: is_nil(a.last_success_at) or a.last_success_at < ^since
-          ),
-          :count
-        )
+    {a, b, c} =
+      from(a in Account,
+        where: a.status == "active",
+        select:
+          {filter(count(a.uuid), ^stale.(d1)), filter(count(a.uuid), ^stale.(d2)),
+           filter(count(a.uuid), ^stale.(d3))}
+      )
+      |> repo().one()
 
-      {days, n}
-    end
+    %{1 => a, 2 => b, 3 => c}
   end
 
   def private_count,
     do: repo().aggregate(from(a in Account, where: a.is_private), :count)
+
+  @doc "How many accounts are due for a visit now."
+  def due_count do
+    now = DateTime.utc_now()
+
+    repo().aggregate(
+      from(a in Account,
+        where: a.status in ["active", "failing"],
+        where: is_nil(a.next_check_at) or a.next_check_at <= ^now
+      ),
+      :count
+    )
+  end
+
+  @doc """
+  Marks accounts as taken by a queued visit: not due again for `minutes`
+  (the visit sets the real next time). A visit that dies without a word (a
+  job timeout) is retried after that, and the scheduler doesn't pick
+  accounts already queued.
+  """
+  def lease(uuids, minutes \\ 60) do
+    until = DateTime.utc_now() |> DateTime.add(minutes * 60) |> DateTime.truncate(:second)
+    repo().update_all(from(a in Account, where: a.uuid in ^uuids), set: [next_check_at: until])
+  end
 
   @doc "The accounts due for a visit, oldest first."
   def due(limit) do
@@ -225,33 +257,54 @@ defmodule PhoenixKitInstagram.Accounts do
   downloads no files).
   """
   def update_options(account, attrs, actor_uuid \\ nil) do
-    kinds =
-      case attrs["kinds"] || attrs[:kinds] do
-        nil ->
-          nil
+    attrs = Map.new(attrs, fn {k, v} -> {to_string(k), v} end)
 
-        "" ->
-          nil
-
-        list when is_list(list) ->
-          list |> Enum.filter(&(&1 in ~w(photo video carousel))) |> Enum.join(",")
-
-        s when is_binary(s) ->
-          s
-      end
-
-    interval =
-      case attrs["interval_hours"] || attrs[:interval_hours] do
-        v when v in [nil, ""] -> nil
-        v -> v |> to_string() |> Integer.parse() |> elem(0) |> max(1) |> min(24 * 30)
-      end
-
-    store = (attrs["store_files"] || attrs[:store_files]) not in [false, "false", nil]
-
-    with {:ok, a} <-
-           update(account, %{kinds: kinds, interval_hours: interval, store_files: store}) do
+    with {:ok, changes} <- option_changes(attrs),
+         {:ok, a} <- update(account, changes) do
       log("instagram.account_options", a, actor_uuid)
       {:ok, a}
+    end
+  end
+
+  # Only the options present are changed.
+  defp option_changes(attrs) do
+    Enum.reduce_while(attrs, {:ok, %{}}, fn
+      {"kinds", v}, {:ok, acc} ->
+        case kinds_value(v) do
+          # An own choice of nothing would store nothing: pause it instead.
+          "" -> {:halt, {:error, :no_kinds}}
+          k -> {:cont, {:ok, Map.put(acc, :kinds, k)}}
+        end
+
+      {"interval_hours", v}, {:ok, acc} ->
+        case interval_value(v) do
+          {:ok, h} -> {:cont, {:ok, Map.put(acc, :interval_hours, h)}}
+          :error -> {:halt, {:error, :invalid_interval}}
+        end
+
+      {"store_files", v}, {:ok, acc} ->
+        {:cont, {:ok, Map.put(acc, :store_files, v not in [false, "false", "0", nil])}}
+
+      _, acc ->
+        {:cont, acc}
+    end)
+  end
+
+  # nil or "" = the module setting; a list (even empty) = this account's own.
+  defp kinds_value(v) when v in [nil, ""], do: nil
+
+  defp kinds_value(list) when is_list(list),
+    do: list |> Enum.filter(&(&1 in ~w(photo video carousel))) |> Enum.join(",")
+
+  defp kinds_value(s) when is_binary(s), do: kinds_value(String.split(s, ",", trim: true))
+
+  defp interval_value(v) when v in [nil, ""], do: {:ok, nil}
+  defp interval_value(v) when is_integer(v), do: {:ok, v |> max(1) |> min(24 * 30)}
+
+  defp interval_value(v) do
+    case Integer.parse(to_string(v)) do
+      {n, ""} -> interval_value(n)
+      _ -> :error
     end
   end
 
@@ -315,35 +368,56 @@ defmodule PhoenixKitInstagram.Accounts do
 
     * `sync_owner("artist:…", "new.handle")` — follows the handle for this
       owner (an account this sync paused earlier is resumed; one staff paused
-      stays paused). The owner's other accounts are paused: an old handle
-      keeps its stored media but is no longer visited.
+      stays paused, a gone one stays gone). The owner's other running
+      accounts are paused: an old handle keeps its stored media but is no
+      longer visited.
     * `sync_owner("artist:…", nil)` — the owner is gone or unpublished: all
-      its accounts are paused, nothing is deleted.
+      its running accounts are paused, nothing is deleted.
 
-  Answers `{:ok, account | nil}`.
+  Answers `{:ok, account | nil}`, or changes nothing and answers
+  `{:error, :invalid_handle}` for something that is not a username or
+  profile link, or `{:error, {:owner_conflict, other_ref}}` when the handle
+  is already followed for another owner (one Instagram account has one
+  owner).
   """
   def sync_owner(owner_ref, handle) when is_binary(owner_ref) do
-    current =
-      if is_binary(handle) and String.trim(handle) != "" do
-        case track(handle, owner_ref: owner_ref) do
-          {:ok, %Account{status: "paused", paused_by: "owner"} = a} ->
-            {:ok, a} = update(a, %{status: "active", paused_by: nil, next_check_at: nil})
-            a
+    handle = if is_binary(handle), do: String.trim(handle), else: nil
 
-          {:ok, a} ->
-            a
+    cond do
+      handle in [nil, ""] ->
+        pause_owned(owner_ref, nil)
+        {:ok, nil}
 
-          {:error, _} ->
-            nil
+      not Account.valid_username?(handle) ->
+        {:error, :invalid_handle}
+
+      true ->
+        case get_by_username(handle) do
+          %Account{owner_ref: other} when other not in [nil, "", owner_ref] ->
+            {:error, {:owner_conflict, other}}
+
+          _ ->
+            with {:ok, account} <- track(handle, owner_ref: owner_ref),
+                 {:ok, account} <- resume_owned(account) do
+              pause_owned(owner_ref, account.uuid)
+              {:ok, account}
+            end
         end
-      end
+    end
+  end
 
+  defp resume_owned(%Account{status: "paused", paused_by: "owner"} = a),
+    do: update(a, %{status: "active", paused_by: nil, next_check_at: nil})
+
+  defp resume_owned(a), do: {:ok, a}
+
+  # Pauses the owner's running accounts other than `keep_uuid`. Staff-paused
+  # and gone accounts keep their state.
+  defp pause_owned(owner_ref, keep_uuid) do
     for a <- by_owner(owner_ref),
-        current == nil or a.uuid != current.uuid,
-        a.status != "paused",
+        a.uuid != keep_uuid,
+        a.status in ["active", "failing"],
         do: update(a, %{status: "paused", paused_by: "owner"})
-
-    {:ok, current}
   end
 
   @doc "Makes the account due at the next scheduler run (\"fetch now\")."
@@ -364,6 +438,8 @@ defmodule PhoenixKitInstagram.Accounts do
   """
   def record_success(account, attrs) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
+    # The row as it is now: a pause made while the visit ran must stand.
+    account = get(account.uuid) || account
 
     hours =
       if attrs[:is_private],
@@ -394,7 +470,18 @@ defmodule PhoenixKitInstagram.Accounts do
       repo().insert_all(
         AccountStat,
         [Map.merge(counts, %{account_uuid: account.uuid, on: Date.utc_today()})],
-        on_conflict: {:replace, [:follower_count, :following_count, :posts_count]},
+        # A count the provider left out keeps the one already noted today.
+        on_conflict:
+          from(s in AccountStat,
+            update: [
+              set: [
+                follower_count: fragment("COALESCE(EXCLUDED.follower_count, ?)", s.follower_count),
+                following_count:
+                  fragment("COALESCE(EXCLUDED.following_count, ?)", s.following_count),
+                posts_count: fragment("COALESCE(EXCLUDED.posts_count, ?)", s.posts_count)
+              ]
+            ]
+          ),
         conflict_target: [:account_uuid, :on]
       )
     end
@@ -421,13 +508,14 @@ defmodule PhoenixKitInstagram.Accounts do
   """
   def record_failure(account, error) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
+    account = get(account.uuid) || account
     failures = account.failure_count + 1
     error_text = error |> inspect() |> String.slice(0, 500)
     gone? = error == :not_found and account.last_error == inspect(:not_found)
 
     status =
       cond do
-        account.status == "paused" -> "paused"
+        account.status in ["paused", "gone"] -> account.status
         gone? -> "gone"
         failures >= 3 -> "failing"
         true -> account.status
@@ -451,12 +539,6 @@ defmodule PhoenixKitInstagram.Accounts do
 
     result
   end
-
-  @doc """
-  A visit that could not happen for a reason that is not this account's
-  fault (the crawler was held): try again when the hold ends.
-  """
-  def postpone(account, until), do: update(account, %{next_check_at: until})
 
   @doc false
   def backoff_hours(failures, account \\ nil),

@@ -14,6 +14,11 @@ defmodule PhoenixKitInstagram.Feed do
   engagement numbers. Frames whose file was not stored (an account set to
   keep no files) are left out unless `with_files: false`.
 
+  By default only accounts that are shown are read: not one the host app
+  paused (an unpublished profile, an old handle) and not one gone from
+  Instagram. `include_hidden: true` reads them too. An unknown option raises,
+  so a misspelt filter never widens a public page to every account.
+
   `PhoenixKitInstagram.Web.Components.feed/1` renders a grid of these.
   """
 
@@ -44,8 +49,30 @@ defmodule PhoenixKitInstagram.Feed do
           comment_count: integer() | nil,
           view_count: integer() | nil,
           username: String.t(),
-          owner_ref: String.t() | nil
+          owner_ref: String.t() | nil,
+          post_uuid: String.t(),
+          account_uuid: String.t(),
+          frames: integer()
         }
+
+  @options [
+    :owner_ref,
+    :owner_prefix,
+    :username,
+    :account_uuid,
+    :kinds,
+    :post_kinds,
+    :first_frame_only,
+    :hashtag,
+    :mention,
+    :since,
+    :until,
+    :limit,
+    :offset,
+    :with_files,
+    :variant,
+    :include_hidden
+  ]
 
   @doc """
   The newest frames, newest post first. Options (all optional):
@@ -62,10 +89,17 @@ defmodule PhoenixKitInstagram.Feed do
     * `limit:` (default 24, at most 500) and `offset:`
     * `with_files:` — default true; false also returns frames with no file
     * `variant:` — the size for `thumb_url`, default `"medium"`
+    * `include_hidden:` — default false; true also reads accounts paused by
+      the host app and accounts gone from Instagram
+
+  The order is stable (post date, then post, then frame), so `offset`
+  pages don't repeat or skip entries while nothing new arrives.
   """
   @spec latest(keyword()) :: [entry()]
   def latest(opts \\ []) do
-    limit = opts |> Keyword.get(:limit, 24) |> min(500) |> max(1)
+    opts = Keyword.validate!(opts, @options)
+    limit = opts |> Keyword.get(:limit, 24) |> to_int(24) |> min(500) |> max(1)
+    offset = opts |> Keyword.get(:offset, 0) |> to_int(0) |> max(0)
     variant = Keyword.get(opts, :variant, "medium")
 
     from(m in Media,
@@ -73,10 +107,28 @@ defmodule PhoenixKitInstagram.Feed do
       on: p.uuid == m.post_uuid,
       join: a in Account,
       on: a.uuid == m.account_uuid,
-      order_by: [desc_nulls_last: p.taken_at, desc: p.inserted_at, asc: m.position],
+      order_by: [
+        desc_nulls_last: p.taken_at,
+        desc: p.inserted_at,
+        desc: p.uuid,
+        asc: m.position,
+        asc: m.uuid
+      ],
       limit: ^limit,
-      offset: ^Keyword.get(opts, :offset, 0),
-      select: {m, p, a}
+      offset: ^offset,
+      select:
+        {m,
+         %{
+           uuid: p.uuid,
+           kind: p.kind,
+           shortcode: p.shortcode,
+           caption: p.caption,
+           taken_at: p.taken_at,
+           like_count: p.like_count,
+           comment_count: p.comment_count,
+           view_count: p.view_count,
+           frames_expected: p.frames_expected
+         }, %{uuid: a.uuid, username: a.username, owner_ref: a.owner_ref}}
     )
     |> where_opts(opts)
     |> repo().all()
@@ -85,6 +137,8 @@ defmodule PhoenixKitInstagram.Feed do
 
   @doc "How many frames `latest/1` would find with these options (ignoring limit)."
   def count(opts \\ []) do
+    opts = Keyword.validate!(opts, @options)
+
     from(m in Media,
       join: p in Post,
       on: p.uuid == m.post_uuid,
@@ -129,13 +183,14 @@ defmodule PhoenixKitInstagram.Feed do
       {:first_frame_only, true}, q ->
         where(q, [m], m.position == 1)
 
+      # `@>` (contains) is what the GIN indexes on these arrays serve.
       {:hashtag, tag}, q ->
         tag = tag |> String.trim_leading("#") |> String.downcase()
-        where(q, [_m, p], ^tag in p.hashtags)
+        where(q, [_m, p], fragment("? @> ?::varchar[]", p.hashtags, ^[tag]))
 
       {:mention, name}, q ->
         name = name |> String.trim_leading("@") |> String.downcase()
-        where(q, [_m, p], ^name in p.mentions)
+        where(q, [_m, p], fragment("? @> ?::varchar[]", p.mentions, ^[name]))
 
       {:since, dt}, q ->
         where(q, [_m, p], p.taken_at >= ^dt)
@@ -154,6 +209,26 @@ defmodule PhoenixKitInstagram.Feed do
         do: where(q, [m], not is_nil(m.file_uuid)),
         else: q
     end)
+    |> then(fn q ->
+      if Keyword.get(opts, :include_hidden, false),
+        do: q,
+        else:
+          where(
+            q,
+            [_m, _p, a],
+            a.status != "gone" and
+              not (a.status == "paused" and coalesce(a.paused_by, "") == "owner")
+          )
+    end)
+  end
+
+  defp to_int(n, _default) when is_integer(n), do: n
+
+  defp to_int(v, default) do
+    case Integer.parse(to_string(v)) do
+      {n, _} -> n
+      :error -> default
+    end
   end
 
   defp escape(s), do: String.replace(s, ~w(% _ \\), &("\\" <> &1))
@@ -185,7 +260,10 @@ defmodule PhoenixKitInstagram.Feed do
       comment_count: p.comment_count,
       view_count: p.view_count,
       username: a.username,
-      owner_ref: a.owner_ref
+      owner_ref: a.owner_ref,
+      post_uuid: p.uuid,
+      account_uuid: a.uuid,
+      frames: p.frames_expected
     }
   end
 

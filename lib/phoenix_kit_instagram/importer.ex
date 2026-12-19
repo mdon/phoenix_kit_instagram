@@ -1,11 +1,17 @@
 defmodule PhoenixKitInstagram.Importer do
   @moduledoc """
   Stores provider posts: downloads each frame into the Instagram library and
-  writes the post and media rows. Everything is deduplicated by Instagram's
-  ids, so importing the same post twice stores nothing new; a carousel whose
-  frames were not all stored last time gets the missing ones.
+  writes the post and media rows.
 
-  One bad frame is skipped and the rest kept, as production does.
+  Posts and frames are unique per account by Instagram's ids: importing the
+  same post twice stores nothing new, and a post two followed accounts share
+  (a collab) is stored for each, its file only once. A carousel whose frames
+  were not all stored last time gets the missing ones, and a frame stored
+  without its file (the account kept no files then) gets it once the account
+  keeps files again.
+
+  One bad frame is skipped and the rest kept, as production does; the visit
+  reports it.
   """
 
   import Ecto.Query
@@ -16,26 +22,54 @@ defmodule PhoenixKitInstagram.Importer do
 
   defp repo, do: PhoenixKit.RepoHelper.repo()
 
-  @doc "Whether a post with this Instagram id is already stored (and complete)."
-  def known?(%{instagram_id: id, frames_expected: expected}) do
-    stored =
-      repo().one(
-        from(p in Post,
-          where: p.instagram_id == ^id,
-          left_join: m in Media,
-          on: m.post_uuid == p.uuid,
-          group_by: p.uuid,
-          select: count(m.uuid)
-        )
-      )
+  @doc """
+  The Instagram ids of `posts` this account already has complete: every
+  frame stored (with its file, if the account keeps files). One query.
+  """
+  def known_ids(%Account{} = account, posts) do
+    ids = posts |> Enum.map(& &1.instagram_id) |> Enum.uniq()
+    with_files? = account.store_files != false
 
-    is_integer(stored) and stored >= expected
+    counts =
+      if ids == [] do
+        %{}
+      else
+        from(p in Post,
+          where: p.account_uuid == ^account.uuid and p.instagram_id in ^ids,
+          left_join: m in Media,
+          on: m.post_uuid == p.uuid and (not ^with_files? or not is_nil(m.file_uuid)),
+          group_by: p.instagram_id,
+          select: {p.instagram_id, count(m.uuid)}
+        )
+        |> repo().all()
+        |> Map.new()
+      end
+
+    for post <- posts,
+        n = counts[post.instagram_id],
+        is_integer(n) and n >= expected(post),
+        into: MapSet.new(),
+        do: post.instagram_id
+  end
+
+  # What the provider gave is what can be stored: a carousel announcing more
+  # frames than it sent is complete once those are in.
+  defp expected(%{frames: [_ | _] = frames}), do: length(frames)
+  defp expected(%{frames_expected: n}) when is_integer(n), do: n
+  defp expected(_), do: 1
+
+  @doc "The newest `taken_at` among the account's stored posts, or nil."
+  def newest_taken_at(%Account{} = account) do
+    repo().one(
+      from(p in Post, where: p.account_uuid == ^account.uuid, select: max(p.taken_at))
+    )
   end
 
   @doc """
-  Imports `posts` for `account`. Answers `{new_posts, [new media uuids], [errors]}`.
-  Posts of a kind switched off (for this account, or in the settings) are
-  left out.
+  Imports `posts` for `account`. Answers `{new_posts, [new media uuids], [errors]}`;
+  an error is `{shortcode, reason}`, and a post kept with some frames missing
+  gives `{shortcode, {:frames_missing, n}}`. Posts of a kind switched off
+  (for this account, or in the settings) are left out.
   """
   def import_posts(%Account{} = account, posts) do
     kinds = Accounts.kinds_for(account)
@@ -44,103 +78,166 @@ defmodule PhoenixKitInstagram.Importer do
     |> Enum.filter(&(Atom.to_string(&1.kind) in kinds))
     |> Enum.sort_by(&(&1.taken_at && DateTime.to_unix(&1.taken_at)))
     |> Enum.reduce({0, [], []}, fn post, {n, media, errors} ->
-      case import_post(account, post) do
+      {result, missing} = import_post_counted(account, post)
+
+      errors =
+        if missing > 0, do: [{post.shortcode, {:frames_missing, missing}} | errors], else: errors
+
+      case result do
         {:ok, :new, uuids} -> {n + 1, media ++ uuids, errors}
         {:ok, :existing, uuids} -> {n, media ++ uuids, errors}
         {:error, reason} -> {n, media, [{post.shortcode, reason} | errors]}
       end
     end)
+    |> then(fn {n, media, errors} -> {n, media, Enum.reverse(errors)} end)
   end
 
   @doc "Imports one post. `{:ok, :new | :existing, new_media_uuids}` or `{:error, reason}`."
   def import_post(%Account{} = account, post) do
+    {result, _missing} = import_post_counted(account, post)
+    result
+  end
+
+  defp import_post_counted(account, post) do
     {status, post_row} =
-      case repo().get_by(Post, instagram_id: post.instagram_id) do
+      case repo().get_by(Post, account_uuid: account.uuid, instagram_id: post.instagram_id) do
         nil -> {:new, nil}
         row -> {:existing, row}
       end
 
-    stored_ids =
+    stored =
       if post_row,
         do:
-          repo().all(
-            from(m in Media, where: m.post_uuid == ^post_row.uuid, select: m.instagram_id)
-          ),
-        else: []
+          repo().all(from(m in Media, where: m.post_uuid == ^post_row.uuid))
+          |> Map.new(&{&1.instagram_id, &1}),
+        else: %{}
 
-    frames =
+    keep_files? = account.store_files != false
+
+    # New frames, and frames stored earlier without their file.
+    todo =
       post.frames
       |> Enum.with_index(1)
-      |> Enum.reject(fn {f, _} -> f.instagram_id in stored_ids end)
-
-    stored =
-      Enum.flat_map(frames, fn {frame, position} ->
-        case store_frame(account, post, frame, position) do
-          {:ok, attrs} ->
-            [attrs]
-
-          {:error, reason} ->
-            Logger.warning(
-              "[instagram] frame #{position} of #{post.shortcode} not stored: #{inspect(reason)}"
-            )
-
-            []
+      |> Enum.filter(fn {f, _} ->
+        case stored[f.instagram_id] do
+          nil -> true
+          %Media{file_uuid: nil} -> keep_files?
+          _ -> false
         end
       end)
 
-    if post_row == nil and stored == [] and frames != [] do
-      {:error, :no_frame_stored}
-    else
-      row = post_row || insert_post!(account, post)
+    results = Enum.map(todo, fn {frame, position} -> {frame, store_frame(account, post, frame, position)} end)
 
-      # One insert per frame, outside a transaction: a frame another job
-      # stored meanwhile fails its unique index and is simply left out.
-      uuids =
-        Enum.flat_map(stored, fn attrs ->
-          %Media{}
-          |> Media.changeset(Map.merge(attrs, %{post_uuid: row.uuid, account_uuid: account.uuid}))
-          |> repo().insert()
-          |> case do
-            {:ok, media} -> [media.uuid]
-            {:error, _changeset} -> []
-          end
-        end)
+    ok = for {frame, {:ok, attrs}} <- results, do: {frame, attrs}
 
-      {:ok, status, uuids}
+    missing =
+      Enum.count(results, fn
+        {frame, {:error, reason}} ->
+          Logger.warning(
+            "[instagram] frame #{frame.instagram_id} of #{post.shortcode} not stored: #{inspect(reason)}"
+          )
+
+          true
+
+        _ ->
+          false
+      end)
+
+    cond do
+      post_row == nil and ok == [] and todo != [] ->
+        {{:error, :no_frame_stored}, 0}
+
+      true ->
+        row = post_row || insert_post!(account, post)
+
+        uuids =
+          Enum.flat_map(ok, fn {frame, attrs} ->
+            case stored[frame.instagram_id] do
+              nil -> insert_media(account, row, attrs, post)
+              media -> fill_file(media, attrs)
+            end
+          end)
+
+        {{:ok, status, uuids}, missing}
+    end
+  end
+
+  defp insert_media(account, row, attrs, post) do
+    %Media{}
+    |> Media.changeset(Map.merge(attrs, %{post_uuid: row.uuid, account_uuid: account.uuid}))
+    |> repo().insert(on_conflict: :nothing, conflict_target: [:account_uuid, :instagram_id])
+    |> case do
+      # A frame another job stored meanwhile: nothing new.
+      {:ok, %Media{uuid: nil}} ->
+        []
+
+      {:ok, media} ->
+        [media.uuid]
+
+      {:error, changeset} ->
+        Logger.warning(
+          "[instagram] frame of #{post.shortcode} not saved: #{inspect(changeset.errors)}"
+        )
+
+        []
+    end
+  end
+
+  defp fill_file(media, attrs) do
+    media
+    |> Media.changeset(Map.take(attrs, [:file_uuid, :poster_file_uuid]))
+    |> repo().update()
+    |> case do
+      {:ok, m} -> [m.uuid]
+      {:error, _} -> []
     end
   end
 
   @doc """
-  Refreshes likes, comments and views of posts already stored (a visit reads
-  them again on the pages it fetches anyway), and the caption's mentions and
-  hashtags. Answers how many were updated.
+  Refreshes what may have changed on posts already stored, from the pages a
+  visit reads anyway: likes, comments, views, the caption (with its mentions
+  and hashtags), the location, tagged people and coauthors. Only what the
+  provider sent is written: a value it left out keeps the stored one.
+  Answers how many posts were updated.
   """
   def update_metrics(posts) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
 
     Enum.count(posts, fn post ->
-      metrics = metrics(post)
+      changes =
+        post
+        |> metrics()
+        |> Map.merge(%{
+          location_name: Map.get(post, :location_name),
+          location_lat: Map.get(post, :location_lat),
+          location_lng: Map.get(post, :location_lng),
+          tagged: nonempty(Map.get(post, :tagged)),
+          coauthors: nonempty(Map.get(post, :coauthors))
+        })
+        |> Map.merge(caption_changes(Map.get(post, :caption)))
+        |> Map.reject(fn {_, v} -> is_nil(v) end)
 
-      if Enum.any?(metrics, fn {_, v} -> is_integer(v) end) or is_binary(post.caption) do
+      if changes == %{} do
+        false
+      else
         {n, _} =
           repo().update_all(
             from(p in Post, where: p.instagram_id == ^post.instagram_id),
-            set:
-              metrics
-              |> Map.merge(%{
-                metrics_at: now,
-                mentions: mentions(post.caption),
-                hashtags: hashtags(post.caption)
-              })
-              |> Enum.to_list()
+            set: Enum.to_list(Map.put(changes, :metrics_at, now))
           )
 
         n > 0
-      else
-        false
       end
     end)
   end
+
+  defp caption_changes(caption) when is_binary(caption),
+    do: %{caption: caption, mentions: mentions(caption), hashtags: hashtags(caption)}
+
+  defp caption_changes(_), do: %{}
+
+  defp nonempty([_ | _] = list), do: list
+  defp nonempty(_), do: nil
 
   defp metrics(post) do
     %{
@@ -200,7 +297,7 @@ defmodule PhoenixKitInstagram.Importer do
     )
     |> repo().insert!(
       on_conflict: {:replace, [:updated_at]},
-      conflict_target: :instagram_id,
+      conflict_target: [:account_uuid, :instagram_id],
       returning: true
     )
   end
@@ -278,7 +375,10 @@ defmodule PhoenixKitInstagram.Importer do
         from(m in Media,
           join: p in assoc(m, :post),
           where: m.account_uuid == ^account.uuid,
-          select: {m, p}
+          # Not the whole post (its raw answer can be large).
+          select:
+            {m,
+             %{taken_at: p.taken_at, frames_expected: p.frames_expected, caption: p.caption}}
         )
       )
 

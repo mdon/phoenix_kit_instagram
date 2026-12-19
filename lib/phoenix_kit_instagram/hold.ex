@@ -19,8 +19,26 @@ defmodule PhoenixKitInstagram.Hold do
   @doc "Reasons that hold the crawler instead of counting against an account."
   def crawler_wide?(reason), do: reason in [:unauthorized, :rate_limited]
 
+  @doc """
+  Holds the crawler for `reason`. A hold already running that ends later is
+  kept as it is (a key refused for 6 hours is not shortened by a rate limit
+  met at the same time). Answers when the hold ends.
+  """
   def hold(reason) do
     until = DateTime.utc_now() |> DateTime.add(duration(reason)) |> DateTime.truncate(:second)
+
+    case current() do
+      %{until: existing} = held when existing != nil ->
+        if DateTime.compare(existing, until) == :lt,
+          do: write(reason, until),
+          else: held.until
+
+      _ ->
+        write(reason, until)
+    end
+  end
+
+  defp write(reason, until) do
     Settings.update_setting(@until, DateTime.to_iso8601(until))
     Settings.update_setting(@reason, Atom.to_string(reason))
     PhoenixKitInstagram.Alerts.held(reason, until)

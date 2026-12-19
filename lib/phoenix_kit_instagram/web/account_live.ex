@@ -55,11 +55,16 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
     account = socket.assigns.account
 
     with true <- manage?(socket),
+         :ok <- not_paused(account),
          {:ok, _} <- Accounts.make_due(account),
          {:ok, _} <- account.uuid |> Visit.new_for() |> Oban.insert() do
       {:noreply, put_flash(socket, :info, "Queued for a visit.")}
     else
-      _ -> {:noreply, put_flash(socket, :error, "Could not queue it.")}
+      {:error, :paused} ->
+        {:noreply, put_flash(socket, :error, "It is paused: resume it to fetch it.")}
+
+      _ ->
+        {:noreply, put_flash(socket, :error, "Could not queue it.")}
     end
   end
 
@@ -81,6 +86,12 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
            ) do
         {:ok, account} ->
           {:noreply, socket |> put_flash(:info, "Options saved.") |> load(account)}
+
+        {:error, :no_kinds} ->
+          {:noreply, put_flash(socket, :error, "Pick at least one kind of post, or pause the account.")}
+
+        {:error, :invalid_interval} ->
+          {:noreply, put_flash(socket, :error, "The interval must be a whole number of hours.")}
 
         {:error, _} ->
           {:noreply, put_flash(socket, :error, "Could not save the options.")}
@@ -117,9 +128,12 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
 
   @impl true
   def handle_info({:instagram_account_changed, uuid}, socket) do
-    if uuid == socket.assigns.account.uuid and Accounts.get(uuid),
-      do: {:noreply, reload(socket)},
-      else: {:noreply, socket}
+    cond do
+      uuid != socket.assigns.account.uuid -> {:noreply, socket}
+      Accounts.get(uuid) -> {:noreply, reload(socket)}
+      # Removed meanwhile (by someone else): back to the list.
+      true -> {:noreply, push_navigate(socket, to: accounts_path())}
+    end
   end
 
   def handle_info({:instagram_new_media, %{account_uuid: uuid}}, socket) do
@@ -216,7 +230,16 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
             <dd :if={@account.biography} class="whitespace-pre-line">{@account.biography}</dd>
             <dt :if={@account.external_url} class="text-base-content/60">Link</dt>
             <dd :if={@account.external_url} class="break-all">
-              <a href={@account.external_url} target="_blank" rel="noopener nofollow" class="link">{@account.external_url}</a>
+              <a
+                :if={web_url?(@account.external_url)}
+                href={@account.external_url}
+                target="_blank"
+                rel="noopener nofollow"
+                class="link"
+              >
+                {@account.external_url}
+              </a>
+              <span :if={!web_url?(@account.external_url)}>{@account.external_url}</span>
             </dd>
             <dt class="text-base-content/60">Followers</dt>
             <dd>
@@ -399,4 +422,17 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
     </div>
     """
   end
+
+  # The link comes from Instagram: only a web address becomes a link.
+  defp web_url?(url) when is_binary(url) do
+    case URI.parse(url) do
+      %URI{scheme: scheme, host: host} when scheme in ["http", "https"] and is_binary(host) and host != "" -> true
+      _ -> false
+    end
+  end
+
+  defp web_url?(_), do: false
+
+  defp not_paused(%{status: "paused"}), do: {:error, :paused}
+  defp not_paused(_), do: :ok
 end

@@ -30,7 +30,7 @@ defmodule PhoenixKitInstagram.Web.StatusLive do
       counts: Accounts.counts(),
       days: days,
       today: today,
-      due: length(Accounts.due(10_000)),
+      due: Accounts.due_count(),
       budget: Config.daily_call_budget(),
       calls_today: Accounts.calls_today(),
       hold: Hold.current(),

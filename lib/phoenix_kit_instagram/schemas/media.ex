@@ -55,6 +55,6 @@ defmodule PhoenixKitInstagram.Schemas.Media do
     ])
     |> validate_required([:post_uuid, :account_uuid, :instagram_id, :kind])
     |> validate_inclusion(:kind, ~w(photo video))
-    |> unique_constraint(:instagram_id)
+    |> unique_constraint([:account_uuid, :instagram_id], name: :phoenix_kit_instagram_media_account_instagram_id_index)
   end
 end

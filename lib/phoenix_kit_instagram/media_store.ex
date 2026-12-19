@@ -56,7 +56,8 @@ defmodule PhoenixKitInstagram.MediaStore do
   Answers `{:ok, file_uuid}` (also when the same bytes were stored before).
   """
   def store(url, kind, filename) when is_binary(url) and url != "" do
-    with {:ok, library} <- library(),
+    with :ok <- check_host(url),
+         {:ok, library} <- library(),
          uploader when is_binary(uploader) <- Config.uploader_uuid() || {:error, :no_uploader} do
       opts =
         [
@@ -70,6 +71,27 @@ defmodule PhoenixKitInstagram.MediaStore do
   end
 
   def store(_url, _kind, _filename), do: {:error, :no_url}
+
+  @doc """
+  Whether files may be downloaded from `url`'s host. The list is the
+  `:media_hosts` app setting: host suffixes, default Instagram's and
+  Facebook's CDNs (`cdninstagram.com`, `fbcdn.net`). `:any` allows every
+  public host (a provider that proxies media through its own domain).
+  Core's download already refuses private and local addresses either way.
+  """
+  def check_host(url) do
+    case Application.get_env(:phoenix_kit_instagram, :media_hosts, ["cdninstagram.com", "fbcdn.net"]) do
+      :any ->
+        :ok
+
+      suffixes ->
+        host = (URI.parse(url).host || "") |> String.downcase()
+
+        if Enum.any?(suffixes, &(host == &1 or String.ends_with?(host, "." <> &1))),
+          do: :ok,
+          else: {:error, {:host_not_allowed, host}}
+    end
+  end
 
   @doc """
   Files a stored file under `account`: its folder (home, or a link when the
@@ -193,24 +215,39 @@ defmodule PhoenixKitInstagram.MediaStore do
   end
 
   defp kind_opts(:video),
-    do: [allowed_types: ["video/"], max_bytes: Config.max_video_bytes(), timeout: 300_000]
+    do: [
+      allowed_types: ["video/mp4", "video/quicktime", "video/webm"],
+      max_bytes: Config.max_video_bytes(),
+      timeout: 300_000
+    ]
 
-  defp kind_opts(_photo), do: [allowed_types: ["image/"], max_bytes: 50_000_000, timeout: 60_000]
+  # Raster images only: an SVG can carry script.
+  defp kind_opts(_photo),
+    do: [
+      allowed_types: ["image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/avif"],
+      max_bytes: 50_000_000,
+      timeout: 60_000
+    ]
 
   @doc """
-  Deletes stored files through storage, but only those no media row and no
-  account picture still points at. Storage keeps one file for identical bytes,
-  so two accounts (a repost, the same avatar) can share one; call this after
-  the rows that pointed at the files are gone.
+  Lets go of stored files once the rows that pointed at them are gone.
+  Storage keeps one file for identical bytes, so two accounts (a repost, the
+  same avatar) can share one, and other modules or the host app can use an
+  Instagram file too (THE BANK on theagents.club). So nothing is deleted
+  here: files no Instagram row points at any more are handed to core's
+  orphan cleanup, which after a minute moves each to the trash only if
+  nothing at all references it then (every module's `file_references/0`).
+  That minute also covers a visit that stored the same bytes a moment ago and
+  is about to write its row. From the trash a file can be restored until
+  core's daily prune. Answers the number of files handed over.
   """
   def delete(file_uuids) do
     candidates = file_uuids |> Enum.reject(&is_nil/1) |> Enum.map(&to_string/1) |> Enum.uniq()
-
     in_use = still_used(candidates)
+    free = Enum.reject(candidates, &MapSet.member?(in_use, &1))
 
-    candidates
-    |> Enum.reject(&MapSet.member?(in_use, &1))
-    |> Enum.each(&Storage.delete_file_completely/1)
+    if free != [], do: Storage.queue_file_cleanup(free)
+    length(free)
   end
 
   defp still_used([]), do: MapSet.new()

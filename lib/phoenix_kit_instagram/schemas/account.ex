@@ -36,23 +36,34 @@ defmodule PhoenixKitInstagram.Schemas.Account do
     field(:interval_hours, :integer)
     field(:store_files, :boolean, default: true)
     field(:paused_by, :string)
+    field(:backfill_cursors, {:array, :string}, default: [])
 
     timestamps(type: :utc_datetime)
   end
 
   def statuses, do: @statuses
 
-  @doc "Instagram usernames: letters, digits, `.` and `_`, at most 30 characters."
+  @doc """
+  The username in `@name`, `name` or a profile URL (a shared link's
+  `?igsh=…` and `#…` are dropped). Instagram usernames: letters, digits, `.`
+  and `_`, at most 30 characters.
+  """
   def normalize_username(username) when is_binary(username) do
     username
     |> String.trim()
     |> String.replace_prefix("@", "")
-    |> String.replace(~r{^(https?://)?(www\.)?instagram\.com/}i, "")
+    |> String.replace(~r{^(https?://)?([a-z]+\.)?instagram\.com/}i, "")
+    |> String.replace(~r{[?#].*$}s, "")
     |> String.trim_trailing("/")
     |> String.downcase()
   end
 
   def normalize_username(_), do: ""
+
+  @doc "Whether `username` (after `normalize_username/1`) is a valid Instagram username."
+  def valid_username?(username),
+    do: Regex.match?(~r/^[a-z0-9._]{1,30}$/, normalize_username(username))
+
 
   def create_changeset(account, attrs) do
     account
@@ -91,7 +102,8 @@ defmodule PhoenixKitInstagram.Schemas.Account do
       :kinds,
       :interval_hours,
       :store_files,
-      :paused_by
+      :paused_by,
+      :backfill_cursors
     ])
     |> update_change(:username, &normalize_username/1)
     |> validate_inclusion(:status, @statuses)

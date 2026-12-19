@@ -19,15 +19,31 @@ defmodule PhoenixKitInstagram.Workers.Scheduler do
       match?({:error, _}, Connection.fetch()) -> {:ok, :no_connection}
       Hold.held?() -> {:ok, :held}
       budget_spent?() -> {:ok, :budget_spent}
-      true -> {:ok, queue(Accounts.due(Config.accounts_per_run()))}
+      true -> {:ok, queue(Accounts.due(per_run()))}
     end
   end
 
-  @doc "Queues a visit for each account; answers how many were queued."
+  @doc """
+  How many accounts one run queues: the `accounts_per_run` setting, or more
+  when more are due than that clears within an hour (12 runs), so a large
+  list or a backlog after an outage is not left behind. At most 200.
+  """
+  def per_run do
+    setting = Config.accounts_per_run()
+    min(max(setting, div(Accounts.due_count() + 11, 12)), max(setting, 200))
+  end
+
+  @doc """
+  Queues a visit for each account, and leases them so the next runs don't
+  pick them again while they wait. Answers how many were queued.
+  """
   def queue(accounts) do
-    accounts
-    |> Enum.map(fn a -> a.uuid |> Visit.new_for() |> Oban.insert() end)
-    |> Enum.count(&match?({:ok, %{conflict?: false}}, &1))
+    queued =
+      accounts
+      |> Enum.map(fn a -> {a.uuid, a.uuid |> Visit.new_for() |> Oban.insert()} end)
+
+    Accounts.lease(for {uuid, {:ok, _}} <- queued, do: uuid)
+    Enum.count(queued, &match?({_, {:ok, %{conflict?: false}}}, &1))
   end
 
   defp budget_spent? do

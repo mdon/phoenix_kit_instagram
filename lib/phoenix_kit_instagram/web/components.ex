@@ -23,7 +23,7 @@ defmodule PhoenixKitInstagram.Web.Components do
     <div :if={@entries != []} class={["grid gap-1", @columns, @class]}>
       <%= for e <- @entries do %>
         <a
-          :if={@link == :instagram and e.permalink}
+          :if={@link == :instagram and is_binary(e.permalink)}
           href={e.permalink}
           target="_blank"
           rel="noopener"
@@ -32,7 +32,7 @@ defmodule PhoenixKitInstagram.Web.Components do
           <.tile entry={e} />
         </a>
         <div
-          :if={not (@link == :instagram and e.permalink)}
+          :if={not (@link == :instagram and is_binary(e.permalink))}
           class="relative block aspect-square overflow-hidden bg-base-200"
         >
           <.tile entry={e} />
@@ -51,6 +51,15 @@ defmodule PhoenixKitInstagram.Web.Components do
       src={@entry.thumb_url}
       alt={@entry.alt || ""}
       loading="lazy"
+      class="h-full w-full object-cover"
+    />
+    <%!-- A video stored without its cover picture: the video's first frame. --%>
+    <video
+      :if={!@entry.thumb_url and @entry.kind == :video and @entry.url}
+      src={@entry.url}
+      muted
+      preload="metadata"
+      playsinline
       class="h-full w-full object-cover"
     />
     <span
