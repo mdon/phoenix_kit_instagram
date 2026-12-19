@@ -95,7 +95,8 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
           {:noreply, socket |> put_flash(:info, "Options saved.") |> load(account)}
 
         {:error, :no_kinds} ->
-          {:noreply, put_flash(socket, :error, "Pick at least one kind of post, or pause the account.")}
+          {:noreply,
+           put_flash(socket, :error, "Pick at least one kind of post, or pause the account.")}
 
         {:error, :invalid_interval} ->
           {:noreply, put_flash(socket, :error, "The interval must be a whole number of hours.")}
@@ -433,8 +434,12 @@ defmodule PhoenixKitInstagram.Web.AccountLive do
   # The link comes from Instagram: only a web address becomes a link.
   defp web_url?(url) when is_binary(url) do
     case URI.parse(url) do
-      %URI{scheme: scheme, host: host} when scheme in ["http", "https"] and is_binary(host) and host != "" -> true
-      _ -> false
+      %URI{scheme: scheme, host: host}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        true
+
+      _ ->
+        false
     end
   end
 

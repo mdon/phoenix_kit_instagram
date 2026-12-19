@@ -225,7 +225,10 @@ defmodule PhoenixKitInstagram.Web.AccountsLive do
     s = to_string(v)
     # = + - @ first (also after spaces, a tab or a line break, or in their
     # full-width forms) would run as a formula in a spreadsheet.
-    s = if String.match?(s, ~r/^[\s\x{3000}]*[=+\-@\x{FF1D}\x{FF0B}\x{FF0D}\x{FF20}]|^[\t\r]/u), do: "'" <> s, else: s
+    s =
+      if String.match?(s, ~r/^[\s\x{3000}]*[=+\-@\x{FF1D}\x{FF0B}\x{FF0D}\x{FF20}]|^[\t\r]/u),
+        do: "'" <> s,
+        else: s
 
     if String.contains?(s, [",", "\"", "\n", "\r"]),
       do: "\"" <> String.replace(s, "\"", "\"\"") <> "\"",

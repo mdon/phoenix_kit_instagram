@@ -32,6 +32,16 @@ defmodule PhoenixKitInstagram.RulesTest do
       assert Crawler.reached_stored?([post("a", 40), post("b", 41)], MapSet.new(["b"]), nil)
     end
 
+    test "a page with only a stored pinned post goes on" do
+      page = [Map.put(post("pinned", 300), :pinned, true)]
+      refute Crawler.reached_stored?(page, MapSet.new(["pinned"]), DateTime.utc_now())
+    end
+
+    test "a pinned post last on the page is passed over" do
+      page = [post("n1", 1), Map.put(post("old", 300), :pinned, true)]
+      refute Crawler.reached_stored?(page, MapSet.new(["old"]), post("x", 5).taken_at)
+    end
+
     test "a page that parsed to nothing goes on" do
       refute Crawler.reached_stored?([], MapSet.new(), DateTime.utc_now())
     end
@@ -77,12 +87,43 @@ defmodule PhoenixKitInstagram.RulesTest do
         "code" => "C9",
         "carousel_media_count" => 10,
         "carousel_media" => [
-          %{"id" => "9_1", "image_versions2" => %{"candidates" => [%{"url" => "https://x/1.jpg"}]}},
-          %{"id" => "9_2", "image_versions2" => %{"candidates" => [%{"url" => "https://x/2.jpg"}]}}
+          %{
+            "id" => "9_1",
+            "image_versions2" => %{"candidates" => [%{"url" => "https://x/1.jpg"}]}
+          },
+          %{
+            "id" => "9_2",
+            "image_versions2" => %{"candidates" => [%{"url" => "https://x/2.jpg"}]}
+          }
         ]
       }
 
-      assert [%{kind: :carousel, frames_expected: 2, frames: [_, _]}] = SocialApi4.feed_item(item)
+      assert [%{kind: :carousel, frames_expected: 2, frames: [f1, f2]}] =
+               SocialApi4.feed_item(item)
+
+      # Instagram's own candidate list when there is no thumbnail_url.
+      assert f1.url == "https://x/1.jpg" and f2.url == "https://x/2.jpg"
+    end
+
+    test "a story is not a post" do
+      assert SocialApi4.feed_item(%{"product_type" => "story", "media_type" => 1, "id" => "s"}) ==
+               []
+    end
+
+    test "tags left out are nil (kept), tags sent empty are [] (removed)" do
+      base = %{"product_type" => "feed", "media_type" => 1, "id" => "1", "code" => "P1"}
+      assert [%{tagged: nil, coauthors: nil}] = SocialApi4.feed_item(base)
+
+      assert [%{tagged: [], coauthors: []}] =
+               SocialApi4.feed_item(
+                 Map.merge(base, %{"usertags" => %{"in" => []}, "coauthor_producers" => []})
+               )
+    end
+
+    test "pinned posts are marked" do
+      item = %{"media_type" => 1, "id" => "1", "timeline_pinned_user_ids" => [42]}
+      assert [%{pinned: true}] = SocialApi4.feed_item(item)
+      assert [%{pinned: false}] = SocialApi4.feed_item(%{"media_type" => 1, "id" => "2"})
     end
   end
 

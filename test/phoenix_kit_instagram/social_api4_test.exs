@@ -86,8 +86,9 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4Test do
     stub(fn conn -> conn |> Plug.Conn.put_status(403) |> Req.Test.json(%{"message" => "no"}) end)
     assert {:error, :unauthorized, 1} = SocialApi4.fetch_profile(@conn, "x")
 
+    # A rate limit is retried once: two requests, both counted.
     stub(fn conn -> conn |> Plug.Conn.put_status(429) |> Req.Test.json(%{}) end)
-    assert {:error, :rate_limited, 1} = SocialApi4.fetch_posts(@conn, "1", nil)
+    assert {:error, :rate_limited, 2} = SocialApi4.fetch_posts(@conn, "1", nil)
 
     stub(fn conn -> Req.Test.json(conn, %{"detail" => "User not found"}) end)
     assert {:error, :not_found, 1} = SocialApi4.fetch_profile(@conn, "x")
@@ -121,7 +122,7 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4Test do
     assert photo.coauthors == ["brand.official"]
     assert photo.raw["code"] == "PHOTO01"
     assert video.view_count == 98_000
-    assert video.tagged == []
+    assert video.tagged == nil
     # a carousel gathers the people tagged on its frames
     assert carousel.tagged == ["frame.person"]
   end

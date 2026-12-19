@@ -183,8 +183,25 @@ defmodule PhoenixKitInstagram.Accounts do
   accounts already queued.
   """
   def lease(uuids, minutes \\ 60) do
-    until = DateTime.utc_now() |> DateTime.add(minutes * 60) |> DateTime.truncate(:second)
-    repo().update_all(from(a in Account, where: a.uuid in ^uuids), set: [next_check_at: until])
+    now = DateTime.utc_now()
+    until = now |> DateTime.add(minutes * 60) |> DateTime.truncate(:second)
+
+    # Only accounts still due: one whose visit already finished keeps the
+    # time that visit set.
+    repo().update_all(
+      from(a in Account,
+        where: a.uuid in ^uuids,
+        where: is_nil(a.next_check_at) or a.next_check_at <= ^now
+      ),
+      set: [next_check_at: until]
+    )
+  end
+
+  @doc "Keeps the places where unfinished walks stopped (see `Crawler`)."
+  def save_cursors(account, cursors) do
+    repo().update_all(from(a in Account, where: a.uuid == ^account.uuid),
+      set: [backfill_cursors: cursors]
+    )
   end
 
   @doc "The accounts due for a visit, oldest first."
@@ -235,8 +252,29 @@ defmodule PhoenixKitInstagram.Accounts do
   end
 
   defp maybe_set_owner(account, owner) when owner in [nil, ""], do: {:ok, account}
-  defp maybe_set_owner(%Account{owner_ref: nil} = a, owner), do: update(a, %{owner_ref: owner})
-  defp maybe_set_owner(account, _owner), do: {:ok, account}
+  defp maybe_set_owner(%Account{owner_ref: owner} = account, owner), do: {:ok, account}
+
+  # Claimed only while nobody owns it (two owners claiming at once: one
+  # wins, the other gets the conflict).
+  defp maybe_set_owner(account, owner) do
+    {n, _} =
+      repo().update_all(
+        from(a in Account, where: a.uuid == ^account.uuid and is_nil(a.owner_ref)),
+        set: [owner_ref: owner, updated_at: DateTime.utc_now() |> DateTime.truncate(:second)]
+      )
+
+    case get(account.uuid) do
+      %Account{owner_ref: ^owner} = account ->
+        if n > 0, do: Events.account_changed(account)
+        {:ok, account}
+
+      %Account{owner_ref: other} ->
+        {:error, {:owner_conflict, other}}
+
+      nil ->
+        {:error, :account_gone}
+    end
+  end
 
   @doc """
   Follows many accounts at once: `text` holds usernames or profile URLs,
@@ -391,14 +429,14 @@ defmodule PhoenixKitInstagram.Accounts do
   owner).
   """
   def sync_owner(owner_ref, handle) when is_binary(owner_ref) do
-    handle = if is_binary(handle), do: String.trim(handle), else: nil
+    handle = if is_binary(handle), do: String.trim(handle), else: handle
 
     cond do
       handle in [nil, ""] ->
         pause_owned(owner_ref, nil)
         {:ok, nil}
 
-      not Account.valid_username?(handle) ->
+      not is_binary(handle) or not Account.valid_username?(handle) ->
         {:error, :invalid_handle}
 
       true ->
@@ -417,21 +455,40 @@ defmodule PhoenixKitInstagram.Accounts do
   end
 
   defp resume_owned(%Account{status: "paused", paused_by: "owner"} = a),
-    do: update(a, %{status: "active", paused_by: nil, next_check_at: nil})
+    do: update(a, %{status: "active", paused_by: nil, next_check_at: nil, hidden: false})
 
+  defp resume_owned(%Account{hidden: true} = a), do: update(a, %{hidden: false})
   defp resume_owned(a), do: {:ok, a}
 
-  # Pauses the owner's running accounts other than `keep_uuid`. Staff-paused
-  # and gone accounts keep their state.
+  # The owner's other accounts are hidden from the feed (whatever their
+  # state), and the running ones paused. Staff-paused and gone accounts keep
+  # their state.
   defp pause_owned(owner_ref, keep_uuid) do
-    for a <- by_owner(owner_ref),
-        a.uuid != keep_uuid,
-        a.status in ["active", "failing"],
-        do: update(a, %{status: "paused", paused_by: "owner"})
+    for a <- by_owner(owner_ref), a.uuid != keep_uuid do
+      if a.status in ["active", "failing"],
+        do: update(a, %{status: "paused", paused_by: "owner", hidden: true}),
+        else: if(!a.hidden, do: update(a, %{hidden: true}))
+    end
   end
 
-  @doc "Makes the account due at the next scheduler run (\"fetch now\")."
-  def make_due(account), do: update(account, %{next_check_at: nil})
+  @doc """
+  Makes the account due at the next scheduler run ("fetch now"). Answers
+  `{:ok, account}`, or `{:error, :account_gone}` when it was removed.
+  """
+  def make_due(account) do
+    repo().update_all(from(a in Account, where: a.uuid == ^account.uuid),
+      set: [next_check_at: nil]
+    )
+
+    case get(account.uuid) do
+      nil ->
+        {:error, :account_gone}
+
+      account ->
+        Events.account_changed(account)
+        {:ok, account}
+    end
+  end
 
   def update(account, attrs) do
     account
@@ -456,10 +513,12 @@ defmodule PhoenixKitInstagram.Accounts do
           do: Config.private_recheck_days() * 24,
           else: interval_for(account)
 
+      # A pause or removal made by staff while this runs is not overwritten.
+      set_status_unless_stopped(account, "active")
+
       update(
         account,
         Map.merge(attrs, %{
-          status: if(account.status == "paused", do: "paused", else: "active"),
           failure_count: 0,
           last_error: nil,
           last_checked_at: now,
@@ -534,9 +593,10 @@ defmodule PhoenixKitInstagram.Accounts do
           true -> account.status
         end
 
+      if status != account.status, do: set_status_unless_stopped(account, status)
+
       result =
         update(account, %{
-          status: status,
           failure_count: failures,
           last_error: error_text,
           last_checked_at: now,
@@ -552,6 +612,13 @@ defmodule PhoenixKitInstagram.Accounts do
 
       result
     end
+  end
+
+  defp set_status_unless_stopped(account, status) do
+    repo().update_all(
+      from(a in Account, where: a.uuid == ^account.uuid and a.status not in ["paused", "gone"]),
+      set: [status: status]
+    )
   end
 
   @doc false

@@ -37,6 +37,8 @@ defmodule PhoenixKitInstagram.Schemas.Account do
     field(:store_files, :boolean, default: true)
     field(:paused_by, :string)
     field(:backfill_cursors, {:array, :string}, default: [])
+    field(:synced_until, :utc_datetime)
+    field(:hidden, :boolean, default: false)
 
     timestamps(type: :utc_datetime)
   end
@@ -63,7 +65,6 @@ defmodule PhoenixKitInstagram.Schemas.Account do
   @doc "Whether `username` (after `normalize_username/1`) is a valid Instagram username."
   def valid_username?(username),
     do: Regex.match?(~r/^[a-z0-9._]{1,30}$/, normalize_username(username))
-
 
   def create_changeset(account, attrs) do
     account
@@ -103,7 +104,9 @@ defmodule PhoenixKitInstagram.Schemas.Account do
       :interval_hours,
       :store_files,
       :paused_by,
-      :backfill_cursors
+      :backfill_cursors,
+      :synced_until,
+      :hidden
     ])
     |> update_change(:username, &normalize_username/1)
     |> validate_inclusion(:status, @statuses)

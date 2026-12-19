@@ -31,6 +31,7 @@ defmodule PhoenixKitInstagram.Schemas.Post do
     field(:coauthors, {:array, :string}, default: [])
     field(:raw, :map)
     field(:metrics_at, :utc_datetime)
+    field(:incomplete_since, :utc_datetime)
 
     has_many(:media, PhoenixKitInstagram.Schemas.Media,
       foreign_key: :post_uuid,
@@ -61,10 +62,13 @@ defmodule PhoenixKitInstagram.Schemas.Post do
       :tagged,
       :coauthors,
       :raw,
-      :metrics_at
+      :metrics_at,
+      :incomplete_since
     ])
     |> validate_required([:account_uuid, :instagram_id, :kind])
     |> validate_inclusion(:kind, ~w(photo video carousel))
-    |> unique_constraint([:account_uuid, :instagram_id], name: :phoenix_kit_instagram_posts_account_instagram_id_index)
+    |> unique_constraint([:account_uuid, :instagram_id],
+      name: :phoenix_kit_instagram_posts_account_instagram_id_index
+    )
   end
 end

@@ -213,14 +213,16 @@ defmodule PhoenixKitInstagram.Feed do
         else: q
     end)
     |> then(fn q ->
-      if Keyword.get(opts, :include_hidden, false),
+      # Only a real `true` shows hidden accounts ("false" from a form
+      # doesn't). Hidden: gone, made private since, or hidden by the host
+      # (its owner unpublished).
+      if Keyword.get(opts, :include_hidden, false) == true,
         do: q,
         else:
           where(
             q,
             [_m, _p, a],
-            a.status != "gone" and
-              not (a.status == "paused" and coalesce(a.paused_by, "") == "owner")
+            a.status != "gone" and not a.hidden and not a.is_private
           )
     end)
   end

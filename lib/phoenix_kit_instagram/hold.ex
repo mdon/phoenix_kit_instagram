@@ -29,15 +29,20 @@ defmodule PhoenixKitInstagram.Hold do
 
   # A key refused for one account may be that account (blocked, private):
   # the crawler holds when a second account meets it within 15 minutes.
+  # Two refusals in the very same instant may both note a strike and hold
+  # nothing; the next refusal holds.
   def hold(:unauthorized = reason, account_uuid) when is_binary(account_uuid) do
     now = System.system_time(:second)
 
-    case Settings.get_setting(@strike, "") |> String.split("|") do
-      [other, at] when other != account_uuid ->
-        if now - String.to_integer(at) <= 900, do: hold(reason, nil), else: strike(account_uuid, now)
-
-      _ ->
-        strike(account_uuid, now)
+    with [other, at] when other != account_uuid <-
+           Settings.get_setting(@strike, "") |> String.split("|"),
+         {at, ""} <- Integer.parse(at),
+         true <- now - at <= 900 do
+      # Two different accounts (or posts) refused: the key, not them.
+      Settings.update_setting(@strike, "", history: false)
+      hold(reason, nil)
+    else
+      _ -> strike(account_uuid, now)
     end
   end
 

@@ -63,7 +63,11 @@ defmodule PhoenixKitInstagram.MediaStore do
         [
           user_uuid: uploader,
           library_uuid: library.uuid,
-          filename: filename
+          filename: filename,
+          # The allowed hosts are checked on the address given; a redirect
+          # could lead anywhere public, so none is followed unless any host
+          # is allowed.
+          max_redirects: if(media_hosts() == :any, do: 3, else: 0)
         ] ++ kind_opts(kind)
 
       store_once(url, opts, 1)
@@ -80,7 +84,7 @@ defmodule PhoenixKitInstagram.MediaStore do
   Core's download already refuses private and local addresses either way.
   """
   def check_host(url) do
-    case Application.get_env(:phoenix_kit_instagram, :media_hosts, ["cdninstagram.com", "fbcdn.net"]) do
+    case media_hosts() do
       :any ->
         :ok
 
@@ -92,6 +96,10 @@ defmodule PhoenixKitInstagram.MediaStore do
           else: {:error, {:host_not_allowed, host}}
     end
   end
+
+  defp media_hosts,
+    do:
+      Application.get_env(:phoenix_kit_instagram, :media_hosts, ["cdninstagram.com", "fbcdn.net"])
 
   @doc """
   Files a stored file under `account`: its folder (home, or a link when the
@@ -184,7 +192,18 @@ defmodule PhoenixKitInstagram.MediaStore do
         set: [folder_uuid: folder_uuid, updated_at: DateTime.utc_now()]
       )
 
-    if n == 0, do: Storage.create_folder_link(folder_uuid, file.uuid), else: :ok
+    if n == 0 do
+      Storage.create_folder_link(folder_uuid, file.uuid)
+    else
+      # A folder holds a file once: as its home or by a link, never both.
+      PhoenixKit.RepoHelper.repo().delete_all(
+        from(l in Storage.FolderLink,
+          where: l.folder_uuid == ^folder_uuid and l.file_uuid == ^file.uuid
+        )
+      )
+
+      :ok
+    end
   end
 
   defp put_in_folder(%{folder_uuid: folder_uuid}, folder_uuid), do: :ok
@@ -236,7 +255,14 @@ defmodule PhoenixKitInstagram.MediaStore do
   # Raster images only: an SVG can carry script.
   defp kind_opts(_photo),
     do: [
-      allowed_types: ["image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/avif"],
+      allowed_types: [
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+        "image/heic",
+        "image/avif"
+      ],
       max_bytes: 50_000_000,
       timeout: 60_000
     ]

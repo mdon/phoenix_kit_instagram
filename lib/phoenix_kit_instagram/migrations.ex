@@ -18,6 +18,8 @@ defmodule PhoenixKitInstagram.Migrations do
     * `4` — posts and media unique per account (a post two followed
       accounts share is stored for both), resumable paging, bigger counters,
       a feed index
+    * `5` — how far the newest posts were read (`synced_until`), a `hidden`
+      flag the host sets, and when a post was first left incomplete
 
   Rolling back drops what the later versions added, data included.
   """
@@ -26,7 +28,7 @@ defmodule PhoenixKitInstagram.Migrations do
 
   alias PhoenixKit.Migrations.Postgres.Helpers
 
-  @current_version 4
+  @current_version 5
   @default_prefix "public"
   @version_table "phoenix_kit_instagram_accounts"
 
@@ -388,16 +390,91 @@ defmodule PhoenixKitInstagram.Migrations do
     """)
   end
 
-  # Fails if a post is now stored for two accounts: those rows have to go
-  # first, by hand.
+  # V5: the paging boundary (`synced_until`: the newest post date a visit
+  # has read from the top of the feed; a post fetched by URL doesn't move
+  # it), `hidden` (the host doesn't show this account: an unpublished owner,
+  # an old handle) and `incomplete_since` on posts (frames still missing).
+  defp step(5, :up, prefix) do
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      add_if_not_exists(:synced_until, :utc_datetime)
+      add_if_not_exists(:hidden, :boolean, null: false, default: false)
+    end
+
+    alter table(:phoenix_kit_instagram_posts, prefix: prefix) do
+      add_if_not_exists(:incomplete_since, :utc_datetime)
+    end
+
+    execute("""
+    UPDATE #{Helpers.qualify_table("phoenix_kit_instagram_accounts", prefix)}
+    SET hidden = true WHERE status = 'paused' AND paused_by = 'owner'
+    """)
+
+    # What was read before is covered: the newest stored date per account.
+    execute("""
+    UPDATE #{Helpers.qualify_table("phoenix_kit_instagram_accounts", prefix)} a
+    SET synced_until = p.newest
+    FROM (SELECT account_uuid, max(taken_at) AS newest
+          FROM #{Helpers.qualify_table("phoenix_kit_instagram_posts", prefix)}
+          GROUP BY account_uuid) p
+    WHERE p.account_uuid = a.uuid
+    """)
+  end
+
+  defp step(5, :down, prefix) do
+    alter table(:phoenix_kit_instagram_posts, prefix: prefix) do
+      remove_if_exists(:incomplete_since, :utc_datetime)
+    end
+
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      remove_if_exists(:synced_until, :utc_datetime)
+      remove_if_exists(:hidden, :boolean)
+    end
+  end
+
+  # Back to one row per Instagram id: where a post (or frame) is stored for
+  # several accounts, all but the earliest copy are deleted, then the counters
+  # go back to integer (a value past 2^31 fails the rollback).
   defp step(4, :down, prefix) do
-    execute("DROP INDEX IF EXISTS #{Helpers.qualify_table("phoenix_kit_instagram_posts_feed_index", prefix)}")
+    execute(
+      "DROP INDEX IF EXISTS #{Helpers.qualify_table("phoenix_kit_instagram_posts_feed_index", prefix)}"
+    )
+
+    for t <- ["phoenix_kit_instagram_media", "phoenix_kit_instagram_posts"] do
+      execute("""
+      DELETE FROM #{Helpers.qualify_table(t, prefix)} x
+      USING #{Helpers.qualify_table(t, prefix)} y
+      WHERE x.instagram_id = y.instagram_id AND x.uuid > y.uuid
+      """)
+    end
+
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      modify(:follower_count, :integer)
+      modify(:following_count, :integer)
+      modify(:posts_count, :integer)
+    end
+
+    alter table(:phoenix_kit_instagram_posts, prefix: prefix) do
+      modify(:like_count, :integer)
+      modify(:comment_count, :integer)
+      modify(:view_count, :integer)
+    end
+
+    alter table(:phoenix_kit_instagram_account_stats, prefix: prefix) do
+      modify(:follower_count, :integer)
+      modify(:following_count, :integer)
+      modify(:posts_count, :integer)
+    end
 
     for t <- [:phoenix_kit_instagram_posts, :phoenix_kit_instagram_media] do
-      drop_if_exists(index(t, [:instagram_id], prefix: prefix, name: "#{t}_instagram_id_lookup_index"))
+      drop_if_exists(
+        index(t, [:instagram_id], prefix: prefix, name: "#{t}_instagram_id_lookup_index")
+      )
 
       drop_if_exists(
-        index(t, [:account_uuid, :instagram_id], prefix: prefix, name: "#{t}_account_instagram_id_index")
+        index(t, [:account_uuid, :instagram_id],
+          prefix: prefix,
+          name: "#{t}_account_instagram_id_index"
+        )
       )
 
       create_if_not_exists(unique_index(t, [:instagram_id], prefix: prefix))

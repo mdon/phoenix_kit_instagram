@@ -35,10 +35,10 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
   @impl true
   def fetch_profile(conn, username_or_id) do
     case get(conn, "/v1/info", username_or_id_or_url: username_or_id) do
-      {:ok, %{"data" => %{"id" => _} = data}} -> {:ok, profile(data), 1}
-      {:ok, %{"detail" => detail}} -> {:error, provider_error(detail), 1}
-      {:ok, _} -> {:error, :no_profile, 1}
-      {:error, reason} -> {:error, reason, 1}
+      {:ok, %{"data" => %{"id" => _} = data}} -> {:ok, profile(data), tries()}
+      {:ok, %{"detail" => detail}} -> {:error, provider_error(detail), tries()}
+      {:ok, _} -> {:error, :no_profile, tries()}
+      {:error, reason} -> {:error, reason, tries()}
     end
   end
 
@@ -50,16 +50,17 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
 
     case get(conn, "/v1.2/posts", params) do
       {:ok, %{"data" => %{"items" => items}} = body} when is_list(items) ->
-        {:ok, %{posts: Enum.flat_map(items, &feed_item/1), next_cursor: next_cursor(body)}, 1}
+        {:ok, %{posts: Enum.flat_map(items, &feed_item/1), next_cursor: next_cursor(body)},
+         tries()}
 
       {:ok, %{"detail" => detail}} ->
-        {:error, provider_error(detail), 1}
+        {:error, provider_error(detail), tries()}
 
       {:ok, _} ->
-        {:error, :no_items, 1}
+        {:error, :no_items, tries()}
 
       {:error, reason} ->
-        {:error, reason, 1}
+        {:error, reason, tries()}
     end
   end
 
@@ -68,18 +69,18 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
     case get(conn, "/v1/post_info", code_or_id_or_url: code_or_url) do
       {:ok, %{"data" => %{"user" => user} = item}} ->
         case single_item(item) do
-          [post] -> {:ok, post, profile(user), 1}
-          [] -> {:error, :unsupported_post, 1}
+          [post] -> {:ok, post, profile(user), tries()}
+          [] -> {:error, :unsupported_post, tries()}
         end
 
       {:ok, %{"detail" => detail}} ->
-        {:error, provider_error(detail), 1}
+        {:error, provider_error(detail), tries()}
 
       {:ok, _} ->
-        {:error, :no_post, 1}
+        {:error, :no_post, tries()}
 
       {:error, reason} ->
-        {:error, reason, 1}
+        {:error, reason, tries()}
     end
   end
 
@@ -108,15 +109,19 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
   def provider_error(detail) when is_binary(detail) do
     # Only a plain "no such user": "user not authorized" and the like are
     # not a reason to call an account gone.
-    if detail =~ ~r/\b(user|account|profile|username)\s+(was\s+)?not\s+found\b|does not exist|no user found|^not found$/i,
-      do: :not_found,
-      else: {:provider, detail}
+    if detail =~
+         ~r/\b(user|account|profile|username)\s+(was\s+)?not\s+found\b|does not exist|no user found|^not found$/i,
+       do: :not_found,
+       else: {:provider, detail}
   end
 
   def provider_error(detail), do: {:provider, inspect(detail)}
 
   @doc false
   def feed_item(%{"product_type" => "feed"} = item), do: [single(item, :photo)]
+  # Stories are not posts (they vanish after a day); an answer mixing one in
+  # leaves it out.
+  def feed_item(%{"product_type" => "story"}), do: []
   def feed_item(%{"product_type" => "clips"} = item), do: [single(item, :video)]
   def feed_item(%{"product_type" => "carousel_container"} = item), do: carousel(item)
   # Older or other product types (igtv, …): by media_type (1 photo, 2 video,
@@ -157,6 +162,7 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
       location_lng: to_float(location["lng"]),
       tagged: usernames(get_in(item, ["usertags", "in"]), ["user", "username"]),
       coauthors: usernames(item["coauthor_producers"], ["username"]),
+      pinned: pinned?(item),
       raw: raw(item)
     }
   end
@@ -174,7 +180,15 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
     |> Enum.uniq()
   end
 
-  defp usernames(_list, _path), do: []
+  # Absent is nil ("not sent": the stored list is kept), present and empty
+  # is [] (removed on Instagram).
+  defp usernames(_list, _path), do: nil
+
+  defp pinned?(item) do
+    item["is_pinned"] == true or
+      match?([_ | _], item["timeline_pinned_user_ids"]) or
+      match?([_ | _], item["clips_tab_pinned_user_ids"])
+  end
 
   # A carousel stays one post; its frames keep Instagram's order. A frame has
   # its own caption only when the author used "multiple captions".
@@ -185,12 +199,18 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
       end)
 
     frame_tags =
-      Enum.flat_map(media, &usernames(get_in(&1, ["usertags", "in"]), ["user", "username"]))
+      Enum.flat_map(
+        media,
+        &(usernames(get_in(&1, ["usertags", "in"]), ["user", "username"]) || [])
+      )
 
     [
       item
       |> details()
-      |> Map.update!(:tagged, &Enum.uniq(&1 ++ frame_tags))
+      |> Map.update!(:tagged, fn
+        nil when frame_tags == [] -> nil
+        tags -> Enum.uniq((tags || []) ++ frame_tags)
+      end)
       |> Map.merge(%{
         instagram_id: to_s(item["id"]),
         shortcode: item["code"],
@@ -215,8 +235,8 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
     %{
       instagram_id: to_s(m["id"]),
       kind: :video,
-      url: m["video_url"],
-      poster_url: m["thumbnail_url"],
+      url: m["video_url"] || best_video(m),
+      poster_url: m["thumbnail_url"] || best_candidate(m),
       width: to_int(m["original_width"]),
       height: to_int(m["original_height"]),
       alt_text: m["accessibility_caption"],
@@ -228,13 +248,28 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
     %{
       instagram_id: to_s(m["id"]),
       kind: :photo,
-      url: m["thumbnail_url"],
+      url: m["thumbnail_url"] || best_candidate(m),
       poster_url: nil,
       width: to_int(m["original_width"]),
       height: to_int(m["original_height"]),
       alt_text: m["accessibility_caption"],
       caption: frame_caption
     }
+  end
+
+  # Instagram's own shape: candidates largest first.
+  defp best_candidate(m) do
+    case get_in(m, ["image_versions2", "candidates"]) do
+      [%{"url" => url} | _] when is_binary(url) -> url
+      _ -> nil
+    end
+  end
+
+  defp best_video(m) do
+    case m["video_versions"] do
+      [%{"url" => url} | _] when is_binary(url) -> url
+      _ -> nil
+    end
   end
 
   defp next_cursor(body) do
@@ -285,7 +320,12 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
 
   # ── HTTP ──────────────────────────────────────────────────────────────
 
+  # The HTTP requests the last call made (a rate-limit retry makes two).
+  defp tries, do: Process.get(:instagram_tries, 1)
+
   defp get(conn, path, params) do
+    Process.put(:instagram_tries, 0)
+
     req =
       Req.new(
         base_url: "https://" <> @host,
@@ -305,6 +345,8 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
   # A rate limit is often per second: one retry after the wait the API asks
   # for (2 to 10 seconds) before it becomes a hold.
   defp request(req, path, params, retries) do
+    Process.put(:instagram_tries, Process.get(:instagram_tries, 0) + 1)
+
     case Req.get(req, url: path, params: params) do
       {:ok, %{status: 429} = resp} when retries > 0 ->
         Process.sleep(retry_after(resp))

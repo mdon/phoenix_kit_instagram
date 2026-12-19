@@ -38,11 +38,15 @@ defmodule PhoenixKitInstagram.Workers.Scheduler do
   pick them again while they wait. Answers how many were queued.
   """
   def queue(accounts) do
-    queued =
-      accounts
-      |> Enum.map(fn a -> {a.uuid, a.uuid |> Visit.new_for() |> Oban.insert()} end)
+    # Leased before the jobs exist, so a visit that finishes quickly sets
+    # its own next time after the lease, not before it.
+    Accounts.lease(Enum.map(accounts, & &1.uuid))
 
-    Accounts.lease(for {uuid, {:ok, _}} <- queued, do: uuid)
+    queued = Enum.map(accounts, fn a -> {a, a.uuid |> Visit.new_for() |> Oban.insert()} end)
+
+    # Not queued after all: due again at the next run.
+    for {a, {:error, _}} <- queued, do: Accounts.make_due(a)
+
     Enum.count(queued, &match?({_, {:ok, %{conflict?: false}}}, &1))
   end
 

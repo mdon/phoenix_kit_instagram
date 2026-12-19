@@ -26,48 +26,62 @@ defmodule PhoenixKitInstagram.Importer do
 
   @doc """
   The Instagram ids of `posts` this account already has complete: every
-  frame stored (with its file, if the account keeps files). One query.
+  frame the provider sent is stored (with its file, if the account keeps
+  files), compared frame by frame. A post left incomplete for a week (a
+  frame too big, gone from the CDN) counts as complete, so it is not tried
+  on every visit for ever. One query.
   """
   def known_ids(%Account{} = account, posts) do
     ids = posts |> Enum.map(& &1.instagram_id) |> Enum.uniq()
     with_files? = account.store_files != false
 
-    counts =
+    rows =
       if ids == [] do
-        %{}
+        []
       else
         from(p in Post,
           where: p.account_uuid == ^account.uuid and p.instagram_id in ^ids,
           left_join: m in Media,
           on: m.post_uuid == p.uuid and (not (^with_files?) or not is_nil(m.file_uuid)),
-          group_by: [p.instagram_id, p.inserted_at],
-          select: {p.instagram_id, {count(m.uuid), p.inserted_at}}
+          select: {p.instagram_id, p.incomplete_since, m.instagram_id}
         )
         |> repo().all()
-        |> Map.new()
       end
+
+    stored =
+      Enum.reduce(rows, %{}, fn {post_id, since, frame_id}, acc ->
+        Map.update(acc, post_id, {since, MapSet.new(List.wrap(frame_id))}, fn {s, set} ->
+          {s, if(frame_id, do: MapSet.put(set, frame_id), else: set)}
+        end)
+      end)
 
     give_up = DateTime.add(DateTime.utc_now(), -@retry_days * 86_400)
 
     for post <- posts,
-        {n, inserted} = counts[post.instagram_id] || {nil, nil},
-        is_integer(n),
-        # A frame that still can't be stored a week on (too big, gone from
-        # the CDN) is not tried on every visit for ever.
-        n >= expected(post) or (n > 0 and DateTime.compare(inserted, give_up) == :lt),
+        {since, frames} = stored[post.instagram_id] || {nil, nil},
+        frames != nil,
+        complete?(post, frames) or (since != nil and DateTime.compare(since, give_up) == :lt),
         into: MapSet.new(),
         do: post.instagram_id
   end
 
-  # What the provider gave is what can be stored: a carousel announcing more
-  # frames than it sent is complete once those are in.
-  defp expected(%{frames: [_ | _] = frames}), do: length(frames)
-  defp expected(%{frames_expected: n}) when is_integer(n), do: n
-  defp expected(_), do: 1
+  # Every frame sent (with an id) is stored. A provider that sends no frames
+  # for a known post: by count.
+  defp complete?(%{frames: [_ | _] = frames}, stored) do
+    frames
+    |> Enum.map(& &1.instagram_id)
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.all?(&MapSet.member?(stored, &1))
+  end
 
-  @doc "The newest `taken_at` among the account's stored posts, or nil."
-  def newest_taken_at(%Account{} = account) do
-    repo().one(from(p in Post, where: p.account_uuid == ^account.uuid, select: max(p.taken_at)))
+  defp complete?(post, stored), do: MapSet.size(stored) >= (post[:frames_expected] || 1)
+
+  @doc false
+  def newest_taken_at(posts) when is_list(posts) do
+    posts
+    |> Enum.map(& &1.taken_at)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.max(DateTime, fn -> nil end)
   end
 
   @doc """
@@ -153,13 +167,18 @@ defmodule PhoenixKitInstagram.Importer do
           false
       end)
 
-    cond do
-      post_row == nil and ok == [] and todo != [] ->
-        {{:error, :no_frame_stored}, 0}
+    # A new post whose frames all failed is still written (marked
+    # incomplete), so the week's limit has a start; the visit reports it.
+    case post_row || insert_post(account, post) do
+      {:error, reason} ->
+        # The account was removed meanwhile: the files just stored go back.
+        MediaStore.delete(
+          Enum.flat_map(ok, fn {_, a} -> [a[:file_uuid], a[:poster_file_uuid]] end)
+        )
 
-      true ->
-        row = post_row || insert_post!(account, post)
+        {{:error, reason}, 0}
 
+      row ->
         uuids =
           Enum.flat_map(ok, fn {frame, attrs} ->
             case stored[frame.instagram_id] do
@@ -168,21 +187,40 @@ defmodule PhoenixKitInstagram.Importer do
             end
           end)
 
-        {{:ok, status, uuids}, missing}
+        mark_completeness(row, missing > 0)
+
+        if post_row == nil and ok == [] and todo != [],
+          do: {{:error, :no_frame_stored}, 0},
+          else: {{:ok, status, uuids}, missing}
     end
   end
+
+  defp mark_completeness(%Post{incomplete_since: nil} = row, true) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    repo().update_all(from(p in Post, where: p.uuid == ^row.uuid), set: [incomplete_since: now])
+  end
+
+  defp mark_completeness(%Post{incomplete_since: since} = row, false) when since != nil,
+    do:
+      repo().update_all(from(p in Post, where: p.uuid == ^row.uuid), set: [incomplete_since: nil])
+
+  defp mark_completeness(_row, _missing?), do: :ok
 
   defp insert_media(account, row, attrs, post) do
     %Media{}
     |> Media.changeset(Map.merge(attrs, %{post_uuid: row.uuid, account_uuid: account.uuid}))
     |> repo().insert(on_conflict: :nothing, conflict_target: [:account_uuid, :instagram_id])
     |> case do
-      # A frame another job stored meanwhile: nothing new.
-      {:ok, %Media{uuid: nil}} ->
-        []
-
       {:ok, media} ->
-        [media.uuid]
+        # With "on conflict do nothing" the struct carries a uuid made here
+        # even when another job stored the frame meanwhile: only a row that
+        # exists is new.
+        if repo().exists?(from(m in Media, where: m.uuid == ^media.uuid)) do
+          [media.uuid]
+        else
+          MediaStore.delete([attrs[:file_uuid], attrs[:poster_file_uuid]])
+          []
+        end
 
       {:error, changeset} ->
         Logger.warning(
@@ -213,7 +251,7 @@ defmodule PhoenixKitInstagram.Importer do
   provider sent is written: a value it left out keeps the stored one.
   Answers how many posts were updated.
   """
-  def update_metrics(posts) do
+  def update_metrics(%Account{} = account, posts) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
 
     Enum.count(posts, fn post ->
@@ -224,8 +262,9 @@ defmodule PhoenixKitInstagram.Importer do
           location_name: Map.get(post, :location_name),
           location_lat: Map.get(post, :location_lat),
           location_lng: Map.get(post, :location_lng),
-          tagged: nonempty(Map.get(post, :tagged)),
-          coauthors: nonempty(Map.get(post, :coauthors))
+          # nil: not sent (kept); []: removed on Instagram.
+          tagged: Map.get(post, :tagged),
+          coauthors: Map.get(post, :coauthors)
         })
         |> Map.merge(caption_changes(Map.get(post, :caption)))
         |> Map.reject(fn {_, v} -> is_nil(v) end)
@@ -235,7 +274,9 @@ defmodule PhoenixKitInstagram.Importer do
       else
         {n, _} =
           repo().update_all(
-            from(p in Post, where: p.instagram_id == ^post.instagram_id),
+            from(p in Post,
+              where: p.account_uuid == ^account.uuid and p.instagram_id == ^post.instagram_id
+            ),
             set: Enum.to_list(Map.put(changes, :metrics_at, now))
           )
 
@@ -248,9 +289,6 @@ defmodule PhoenixKitInstagram.Importer do
     do: %{caption: caption, mentions: mentions(caption), hashtags: hashtags(caption)}
 
   defp caption_changes(_), do: %{}
-
-  defp nonempty([_ | _] = list), do: list
-  defp nonempty(_), do: nil
 
   defp metrics(post) do
     %{
@@ -282,6 +320,18 @@ defmodule PhoenixKitInstagram.Importer do
     |> Regex.scan(text, capture: :all_but_first)
     |> Enum.map(fn [h] -> String.downcase(h) end)
     |> Enum.uniq()
+  end
+
+  defp insert_post(account, post) do
+    insert_post!(account, post)
+  rescue
+    # The account row is gone (removed while this ran).
+    e in [Ecto.ConstraintError, Postgrex.Error] ->
+      Logger.info(
+        "[instagram] post #{post.shortcode} not saved: #{Exception.message(e) |> String.slice(0, 200)}"
+      )
+
+      {:error, :account_gone}
   end
 
   defp insert_post!(account, post) do

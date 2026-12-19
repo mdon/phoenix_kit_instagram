@@ -115,7 +115,7 @@ Settings in your config:
 
 ```elixir
 config :phoenix_kit_instagram,
-  # labels and links for the owner column: refs -> %{ref => %{name: _, path: _}}
+  # labels and links for the owner column: refs -> %{ref => {label, path_or_nil}}
   owner_resolver: {MyApp.Instagram, :owners},
   # hosts files may be downloaded from (suffixes), or :any for a provider that proxies media
   media_hosts: ["cdninstagram.com", "fbcdn.net"]

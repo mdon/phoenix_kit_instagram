@@ -4,14 +4,16 @@ defmodule PhoenixKitInstagram.Crawler do
 
   A visit reads the profile (numeric id, private flag, picture), then pages
   through the newest posts until it reaches what it already has: a page
-  ending in a stored post, or in one older than the newest stored. Pinned
-  posts at the top of a feed don't stop it. Production reads only the first
+  ending in a stored post, or in one no newer than the newest post an
+  earlier visit read from the top of the feed (`synced_until`; a post
+  fetched by URL doesn't move it). Pinned posts don't stop it. Production reads only the first
   page, so posts made while its crawler was stopped are lost; paging back
   catches up instead.
 
   When `max_pages` (or the budget, or an error) cuts a walk short, the place
-  is kept on the account (`backfill_cursors`) and the next visits go on from
-  there after reading the newest page, until the gap is closed.
+  is kept on the account (`backfill_cursors`, the newest gap first, at most
+  5) and the next visits go on from there after reading the newest page,
+  until the gap is closed. `max_pages` is for the whole visit.
 
   Every visit is written to the fetch log with the API calls it used. The
   daily call budget is checked before a visit and before each page; visits
@@ -38,6 +40,8 @@ defmodule PhoenixKitInstagram.Crawler do
 
   alias PhoenixKitInstagram.Schemas.Account
 
+  @max_gaps 5
+
   @doc "Visits `account`. Answers `{:ok, summary}` or `{:error, reason}`."
   def visit(%Account{} = account) do
     started = DateTime.utc_now()
@@ -53,9 +57,7 @@ defmodule PhoenixKitInstagram.Crawler do
         # it backs off and shows on its page instead of vanishing as a dead job.
         e ->
           reason = {:crash, Exception.message(e) |> String.slice(0, 300)}
-          Accounts.record_failure(account, reason)
-          log(account, "account", started, "error", 0, 0, calls_so_far(), inspect(reason))
-          {:error, reason}
+          fail(account, reason, started, calls_so_far())
       end
     else
       {:error, reason} ->
@@ -67,31 +69,62 @@ defmodule PhoenixKitInstagram.Crawler do
     end
   end
 
+  # Counts against the account and logs it; an account removed meanwhile is
+  # logged under its name only.
+  defp fail(account, reason, started, calls) do
+    case Accounts.record_failure(account, reason) do
+      {:error, :account_gone} ->
+        log(
+          nil,
+          "account",
+          started,
+          "skipped",
+          0,
+          0,
+          calls,
+          "removed during the visit",
+          account.username
+        )
+
+      _ ->
+        log(account, "account", started, "error", 0, 0, calls, inspect(reason))
+    end
+
+    {:error, reason}
+  end
+
   defp do_visit(account, provider, conn, started) do
     {result, calls} =
-      with {:ok, profile, c1} <-
-             counted(provider.fetch_profile(conn, account.instagram_id || account.username)),
-           {:ok, walk, c2} <- posts_of(account, profile, provider, conn) do
-        {{:ok, profile, walk}, c1 + c2}
-      else
-        {:error, reason, calls} -> {{:error, reason}, calls}
+      case counted(provider.fetch_profile(conn, account.instagram_id || account.username)) do
+        {:ok, profile, c1} ->
+          # The profile call counts against the budget the pages get.
+          case posts_of(account, profile, provider, conn, c1) do
+            {:ok, walk, c2} -> {{:ok, profile, walk}, c1 + c2}
+            {:error, reason, c2} -> {{:error, reason}, c1 + c2}
+          end
+
+        {:error, reason, c1} ->
+          {{:error, reason}, c1}
       end
 
     case result do
       {:ok, profile, walk} ->
         {new_posts, media_uuids, errors} = Importer.import_posts(account, walk.posts)
-        Importer.update_metrics(walk.known)
+        Importer.update_metrics(account, walk.known)
         picture = maybe_store_picture(account, profile)
         old_picture = account.profile_picture_file_uuid
 
         # Every frame failed to store (storage down, no uploader…): the
         # posts are not lost, they are fetched again, but the visit failed.
+        # The places reached and a crawler-wide stop are still kept.
         if new_posts == 0 and media_uuids == [] and errors != [] and
              Enum.all?(errors, &match?({_, :no_frame_stored}, &1)) do
-          reason = {:storage, length(errors)}
-          Accounts.record_failure(account, reason)
-          log(account, "account", started, "error", 0, 0, calls, inspect(reason))
-          {:error, reason}
+          Accounts.save_cursors(account, walk.cursors)
+
+          if walk.stop_reason && Hold.crawler_wide?(walk.stop_reason),
+            do: Hold.hold(walk.stop_reason, account.uuid)
+
+          fail(account, {:storage, length(errors)}, started, calls)
         else
           finish_visit(
             account,
@@ -111,12 +144,10 @@ defmodule PhoenixKitInstagram.Crawler do
         if Hold.crawler_wide?(reason) and Hold.hold(reason, account.uuid) do
           Accounts.make_due(account)
           log(account, "account", started, "held", 0, 0, calls, inspect(reason))
+          {:error, reason}
         else
-          Accounts.record_failure(account, reason)
-          log(account, "account", started, "error", 0, 0, calls, inspect(reason))
+          fail(account, reason, started, calls)
         end
-
-        {:error, reason}
     end
   end
 
@@ -152,7 +183,8 @@ defmodule PhoenixKitInstagram.Crawler do
         full_name: profile.full_name,
         is_private: profile.is_private,
         username: new_username(account, profile.username),
-        backfill_cursors: walk.cursors
+        backfill_cursors: walk.cursors,
+        synced_until: later(account.synced_until, walk.synced_until)
       })
       |> Map.merge(
         profile
@@ -182,9 +214,11 @@ defmodule PhoenixKitInstagram.Crawler do
     Accounts.record_stats(account, profile)
 
     # A crawler-wide error on a later page: what came before is kept, and
-    # the crawler holds.
-    if walk.stop_reason && Hold.crawler_wide?(walk.stop_reason),
-      do: Hold.hold(walk.stop_reason, account.uuid)
+    # the crawler holds. A first refused key holds nothing yet: it counts
+    # against this account, as on the first page.
+    if walk.stop_reason && Hold.crawler_wide?(walk.stop_reason) &&
+         !Hold.hold(walk.stop_reason, account.uuid),
+       do: Accounts.record_failure(account, walk.stop_reason)
 
     # The old picture goes once no row points at it any more.
     if old_picture && old_picture != account.profile_picture_file_uuid,
@@ -195,9 +229,10 @@ defmodule PhoenixKitInstagram.Crawler do
     notes =
       [
         if(errors != [], do: inspect(Enum.take(errors, 5))),
-        walk.stop_reason && "stopped: #{inspect(walk.stop_reason)}"
+        walk.stop_reason && "stopped: #{inspect(walk.stop_reason)}",
+        walk.dropped > 0 && "#{walk.dropped} older gap(s) given up (more than #{@max_gaps})"
       ]
-      |> Enum.reject(&is_nil/1)
+      |> Enum.reject(&(&1 in [nil, false]))
 
     log(
       account,
@@ -243,22 +278,35 @@ defmodule PhoenixKitInstagram.Crawler do
     end
   end
 
-  # A private account shows no posts: nothing to page through.
-  defp posts_of(_account, %{is_private: true}, _provider, _conn),
-    do: {:ok, %{posts: [], known: [], cursors: [], stop_reason: nil}, 0}
+  # A private account shows no posts: nothing to page through. The places
+  # where earlier walks stopped are kept for when it is public again.
+  defp posts_of(account, %{is_private: true}, _provider, _conn, _spent),
+    do:
+      {:ok,
+       %{
+         posts: [],
+         known: [],
+         cursors: account.backfill_cursors || [],
+         stop_reason: nil,
+         synced_until: nil,
+         dropped: 0
+       }, 0}
 
-  defp posts_of(account, profile, provider, conn) do
-    budget = budget_left()
-    newest = Importer.newest_taken_at(account)
-    # Only the walk from the newest page stops at "older than the newest
-    # stored": a gap being filled is older than that by definition, and stops
-    # only at a post it has.
+  defp posts_of(account, profile, provider, conn, spent) do
+    budget = minus(budget_left(), spent)
+    pages = Config.max_pages()
+    # Only the walk from the newest page stops at "no newer than what was
+    # read before": a gap being filled is older than that by definition, and
+    # stops only at a post it has.
     walk = fn
-      nil, b -> walk(account, provider, conn, profile.instagram_id, newest, nil, b)
-      gap, b -> walk(account, provider, conn, profile.instagram_id, nil, gap, b)
+      nil, b, n ->
+        walk(account, provider, conn, profile.instagram_id, account.synced_until, nil, b, n)
+
+      gap, b, n ->
+        walk(account, provider, conn, profile.instagram_id, nil, gap, b, n)
     end
 
-    case walk.(nil, budget) do
+    case walk.(nil, budget, pages) do
       {:error, reason, calls} ->
         {:error, reason, calls}
 
@@ -266,11 +314,11 @@ defmodule PhoenixKitInstagram.Crawler do
         cursors = account.backfill_cursors || []
 
         # The newest page is read first. Then, if the head walk ended
-        # normally, the oldest gap left by an earlier visit goes on.
+        # normally and pages are left, the newest gap left earlier goes on.
         {posts, known, cursors, calls, stop} =
           case {head.outcome, cursors} do
-            {:done, [gap | rest]} ->
-              {:ok, back} = walk.(gap, minus(budget, head.calls))
+            {:done, [gap | rest]} when head.pages < pages ->
+              {:ok, back} = walk.(gap, minus(budget, head.calls), pages - head.pages)
 
               rest =
                 case back.outcome do
@@ -282,19 +330,33 @@ defmodule PhoenixKitInstagram.Crawler do
               {head.posts ++ back.posts, head.known ++ back.known, rest, head.calls + back.calls,
                stop_reason(back.outcome)}
 
-            {:done, []} ->
-              {head.posts, head.known, [], head.calls, nil}
+            {:done, cursors} ->
+              {head.posts, head.known, cursors, head.calls, nil}
 
             {{:cut, c}, _} ->
-              {head.posts, head.known, Enum.take([c | cursors], 5), head.calls, nil}
+              {head.posts, head.known, [c | cursors], head.calls, nil}
 
             {{:stopped, c, reason}, _} ->
-              {head.posts, head.known, Enum.take([c | cursors], 5), head.calls, reason}
+              {head.posts, head.known, [c | cursors], head.calls, reason}
           end
 
-        {:ok, %{posts: posts, known: known, cursors: cursors, stop_reason: stop}, calls}
+        {:ok,
+         %{
+           posts: posts,
+           known: known,
+           cursors: Enum.take(cursors, @max_gaps),
+           dropped: max(length(cursors) - @max_gaps, 0),
+           stop_reason: stop,
+           # Everything newer than the head walk's newest post was read (or
+           # its place is kept as a gap).
+           synced_until: Importer.newest_taken_at(head.posts ++ head.known)
+         }, calls}
     end
   end
+
+  defp later(nil, b), do: b
+  defp later(a, nil), do: a
+  defp later(a, b), do: if(DateTime.compare(a, b) == :lt, do: b, else: a)
 
   defp stop_reason({:stopped, _, reason}), do: reason
   defp stop_reason(_), do: nil
@@ -304,10 +366,10 @@ defmodule PhoenixKitInstagram.Crawler do
   # `:done` (reached stored posts or the end), `{:cut, cursor}` (pages or
   # budget ran out) or `{:stopped, cursor, reason}` (a page failed); or
   # `{:error, reason, calls}` when the very first page of the newest failed.
-  defp walk(account, provider, conn, instagram_id, newest, start, budget) do
+  defp walk(account, provider, conn, instagram_id, newest, start, budget, max_pages) do
     Enum.reduce_while(
-      1..Config.max_pages(),
-      %{posts: [], known: [], calls: 0, cursor: start, outcome: nil},
+      1..max(max_pages, 1),
+      %{posts: [], known: [], calls: 0, pages: 0, cursor: start, outcome: nil},
       fn _, st ->
         if budget != :infinity and st.calls >= budget do
           {:halt, %{st | outcome: {:cut, st.cursor}}}
@@ -316,7 +378,14 @@ defmodule PhoenixKitInstagram.Crawler do
             {:ok, %{posts: posts, next_cursor: next}, c} ->
               known_ids = Importer.known_ids(account, posts)
               {seen, new} = Enum.split_with(posts, &MapSet.member?(known_ids, &1.instagram_id))
-              st = %{st | posts: st.posts ++ new, known: st.known ++ seen, calls: st.calls + c}
+
+              st = %{
+                st
+                | posts: st.posts ++ new,
+                  known: st.known ++ seen,
+                  calls: st.calls + c,
+                  pages: st.pages + 1
+              }
 
               cond do
                 reached_stored?(posts, known_ids, newest) or is_nil(next) ->
@@ -351,17 +420,21 @@ defmodule PhoenixKitInstagram.Crawler do
   defp posts_error(other), do: other
 
   @doc false
-  # The walk has reached what is already stored when the page's last post is
-  # stored, or older than the newest stored one. Pinned posts sit at the top
-  # of a feed, so a stored (pinned) post first on the page does not count.
-  # A page that parsed to nothing (only unsupported kinds) goes on.
-  def reached_stored?([], _known_ids, _newest), do: false
-
+  # The walk has reached what is already stored when the page's last post
+  # that is not pinned is stored, or no newer than `newest` (what earlier
+  # visits read from the top). Pinned posts (marked by the provider) are old
+  # posts shown first, so they never count. A page with nothing else (only
+  # pinned or unsupported kinds) goes on.
   def reached_stored?(posts, known_ids, newest) do
-    last = List.last(posts)
+    case posts |> Enum.reject(&Map.get(&1, :pinned, false)) |> List.last() do
+      nil ->
+        false
 
-    MapSet.member?(known_ids, last.instagram_id) or
-      (newest != nil and last.taken_at != nil and DateTime.compare(last.taken_at, newest) != :gt)
+      last ->
+        MapSet.member?(known_ids, last.instagram_id) or
+          (newest != nil and last.taken_at != nil and
+             DateTime.compare(last.taken_at, newest) != :gt)
+    end
   end
 
   # Notes the calls a provider answer used, so a crash still logs them.
@@ -466,7 +539,7 @@ defmodule PhoenixKitInstagram.Crawler do
         {:ok, post, profile, calls} ->
           followed =
             Accounts.get_by_instagram_id(profile.instagram_id) ||
-              Accounts.get_by_username(profile.username) ||
+              same_account_by_name(profile) ||
               if(opts[:follow], do: follow_for_post(profile, opts))
 
           case followed do
@@ -510,7 +583,9 @@ defmodule PhoenixKitInstagram.Crawler do
           end
 
         {:error, reason, calls} ->
-          if Hold.crawler_wide?(reason), do: Hold.hold(reason)
+          # A refused key on one post is not yet the whole crawler's trouble:
+          # it takes a second refusal (any account) within 15 minutes.
+          if Hold.crawler_wide?(reason), do: Hold.hold(reason, "post:" <> code)
           log(nil, "post", started, "error", 0, 0, calls, inspect(reason), code)
           {:error, reason}
       end
@@ -527,6 +602,15 @@ defmodule PhoenixKitInstagram.Crawler do
          ) do
       [_, code] -> code
       _ -> input
+    end
+  end
+
+  # By name only while the stored row has no Instagram id yet, or the same
+  # one: a name Instagram gave to another account is not that account.
+  defp same_account_by_name(profile) do
+    case Accounts.get_by_username(profile.username) do
+      %Account{instagram_id: id} = account when id in [nil, profile.instagram_id] -> account
+      _ -> nil
     end
   end
 
@@ -561,6 +645,12 @@ defmodule PhoenixKitInstagram.Crawler do
          error \\ nil,
          username \\ nil
        ) do
+    # The row may be gone (removed during the visit): log under the name.
+    account =
+      if account && Accounts.get(account.uuid),
+        do: account,
+        else: account && %{account | uuid: nil}
+
     Accounts.log_fetch(%{
       account_uuid: account && account.uuid,
       username: (account && account.username) || username,
