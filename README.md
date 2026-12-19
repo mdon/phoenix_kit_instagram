@@ -41,7 +41,8 @@ and carousels frame by frame, with captions and alt text.
   account's folder. Text written by staff is never overwritten.
 - Removing an account deletes its rows and its folder. Its files are handed to core's
   orphan cleanup, which moves a file to the trash a minute later only if nothing at all
-  uses it then (another account, or another module through its `file_references/0`).
+  uses it then (another account, another module through its `file_references/0`, or
+  the host's own tables through core's `:file_reference_sources` config).
   From the trash it can be restored until core's daily prune.
 - Admin pages:
   - **Instagram → Accounts:** search and filters (status, owner, private, not visited
@@ -123,6 +124,14 @@ config :phoenix_kit_instagram,
 
 The module's file references are checked by core's orphan cleanup in the `public`
 schema only, as core looks there; install it in `public`.
+
+If your app keeps its own records of these files (a curated selection, say), declare
+those columns in core's config, or the orphan cleanup will not see them: core reads a
+module's `file_references/0` only for tables named `phoenix_kit_*`.
+
+```elixir
+config :phoenix_kit, :file_reference_sources, [{"my_picks", :file_uuid}]
+```
 
 For development without an API key, point the module at your own stand-in provider:
 
