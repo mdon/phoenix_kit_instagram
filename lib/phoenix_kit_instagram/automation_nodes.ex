@@ -158,6 +158,9 @@ defmodule PhoenixKitInstagram.AutomationNodes do
   defp select_rows(%Ecto.Query{select: nil} = q), do: select(q, [m, p, a], {m, p, a})
   defp select_rows(q), do: q
 
+  defp filter_accounts(q, name) when is_binary(name) and name != "",
+    do: filter_accounts(q, String.split(name, ~r/[\s,]+/, trim: true))
+
   defp filter_accounts(q, list) when is_list(list) and list != [] do
     names = Enum.map(list, &(&1 |> to_string() |> String.trim_leading("@") |> String.downcase()))
     where(q, [..., a], fragment("lower(?)", a.username) in ^names)
