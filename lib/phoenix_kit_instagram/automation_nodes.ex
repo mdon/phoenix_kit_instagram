@@ -29,7 +29,7 @@ defmodule PhoenixKitInstagram.AutomationNodes do
     label: "Accounts",
     type: :list,
     default: [],
-    help: "Usernames; empty for every followed account."
+    help: "Usernames to take, without @. Empty: every account the Instagram module follows (add accounts in Instagram → Accounts)."
   }
 
   @start %{
@@ -46,7 +46,7 @@ defmodule PhoenixKitInstagram.AutomationNodes do
         key: "instagram.new_media",
         name: "New Instagram media",
         description: "Starts a run for each photo or video copied in from a followed Instagram account.",
-        details: "Where the data comes from: the Instagram module (Instagram in the sidebar) follows the accounts listed there and, on the schedule set in its settings, copies their new posts' photos and videos into the Media library, in the Instagram library with a folder per account. Each copied photo or video starts one run, right after it is copied (and the minute check catches any it missed).\n\nThe run starts with: file_uuid (the copied file), poster_file_uuid (a video's still), kind (photo or video), width, height, duration_ms, caption, alt_text, taken_at, position in the post, post_url, shortcode, username and the media, post and account uuids.\n\nChoose accounts and kinds below. On switching on it takes only what arrives from then on, unless you choose to include everything already copied.",
+        details: "Where the data comes from: the Instagram module (Instagram in the sidebar), not this node. You add the accounts to follow there (Instagram \u2192 Accounts). Its crawler wakes every 5 minutes and visits the accounts that are due, 10 per round by default, each account about once every 24 hours; both are set in Instagram \u2192 Settings, with a daily limit of API calls. For the crawler, new means posts newer than the ones it already copied from that account. It copies their photos and videos into the Media library (the Instagram library, a folder per account).\n\nThis node never calls Instagram itself: it watches what the crawler copied and starts one run per photo or video. New here means copied after the workflow was switched on, or also everything copied before, if you chose that when switching on. Accounts narrows it to some usernames; empty means every account the module follows. When it runs (as things arrive, or in a nightly batch) is set when you switch the workflow on.\n\nThe run starts with: file_uuid (the copied file), poster_file_uuid (a video's still), kind (photo or video), width, height, duration_ms, caption, alt_text, taken_at, position in the post, post_url, shortcode, username and the media, post and account uuids.",
         category: "Instagram",
         icon: "hero-camera",
         kind: :trigger,
