@@ -45,7 +45,8 @@ defmodule PhoenixKitInstagram.AutomationNodes do
       %{
         key: "instagram.new_media",
         name: "New Instagram media",
-        description: "A run for each photo or video copied in from a followed account.",
+        description: "Starts a run for each photo or video copied in from a followed Instagram account.",
+        details: "Where the data comes from: the Instagram module (Instagram in the sidebar) follows the accounts listed there and, on the schedule set in its settings, copies their new posts' photos and videos into the Media library, in the Instagram library with a folder per account. Each copied photo or video starts one run, right after it is copied (and the minute check catches any it missed).\n\nThe run starts with: file_uuid (the copied file), poster_file_uuid (a video's still), kind (photo or video), width, height, duration_ms, caption, alt_text, taken_at, position in the post, post_url, shortcode, username and the media, post and account uuids.\n\nChoose accounts and kinds below. On switching on it takes only what arrives from then on, unless you choose to include everything already copied.",
         category: "Instagram",
         icon: "hero-camera",
         kind: :trigger,
@@ -63,7 +64,8 @@ defmodule PhoenixKitInstagram.AutomationNodes do
       %{
         key: "instagram.new_post",
         name: "New Instagram post",
-        description: "A run for each post, with its photos and videos as a list.",
+        description: "Starts a run for each Instagram post copied in, with its photos and videos as a list.",
+        details: "Where the data comes from: the same copies as New Instagram media (the Instagram module's followed accounts, copied into the Media library), but one run per post instead of one per photo.\n\nThe run starts with the post (caption, post_url, shortcode, taken_at, username, account and post uuids) and media: a list of its photos and videos, each with the fields New Instagram media gives. Put a For each after it to handle every photo of a carousel.",
         category: "Instagram",
         icon: "hero-photo",
         kind: :trigger,
@@ -75,7 +77,8 @@ defmodule PhoenixKitInstagram.AutomationNodes do
       %{
         key: "instagram.get_post",
         name: "Get Instagram post",
-        description: "The post, its account and every photo and video of it.",
+        description: "Adds the whole post a photo or video belongs to: caption, account, every photo.",
+        details: "Looks up, in the Instagram module's copies, the post a photo or video belongs to. Give it a media uuid ({{ media_uuid }}, which New Instagram media provides). It adds the post (caption, post_url, taken_at), its account and every photo and video of the post, under post. Nothing is fetched from Instagram itself.",
         category: "Instagram",
         icon: "hero-magnifying-glass",
         run: {__MODULE__, :run_get_post},
