@@ -376,6 +376,7 @@ defmodule PhoenixKitInstagram.Importer do
        alt_text: frame.alt_text,
        caption: frame.caption,
        width: frame.width,
+       duration_ms: Map.get(frame, :duration_ms),
        height: frame.height,
        file_uuid: nil,
        poster_file_uuid: nil
@@ -410,6 +411,7 @@ defmodule PhoenixKitInstagram.Importer do
          alt_text: frame.alt_text,
          caption: frame.caption,
          width: frame.width,
+         duration_ms: Map.get(frame, :duration_ms),
          height: frame.height,
          file_uuid: file_uuid,
          poster_file_uuid: poster_uuid

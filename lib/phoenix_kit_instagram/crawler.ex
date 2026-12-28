@@ -183,6 +183,7 @@ defmodule PhoenixKitInstagram.Crawler do
         full_name: profile.full_name,
         is_private: profile.is_private,
         username: new_username(account, profile.username),
+        former_usernames: former_usernames(account, new_username(account, profile.username)),
         backfill_cursors: walk.cursors,
         synced_until: later(account.synced_until, walk.synced_until)
       })
@@ -257,6 +258,14 @@ defmodule PhoenixKitInstagram.Crawler do
        gaps: length(walk.cursors)
      }}
   end
+
+  # The old name is remembered when Instagram renamed the account: a host
+  # still holding it (sync_owner) finds this account instead of following
+  # the old name as a new one.
+  defp former_usernames(%Account{username: same} = a, same), do: a.former_usernames || []
+
+  defp former_usernames(account, _new),
+    do: Enum.uniq((account.former_usernames || []) ++ [account.username])
 
   # Instagram renamed the account to a name another followed row already
   # has: keep ours (the two rows are the same account; staff decide).

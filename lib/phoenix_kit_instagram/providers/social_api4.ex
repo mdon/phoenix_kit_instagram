@@ -240,7 +240,8 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
       width: to_int(m["original_width"]),
       height: to_int(m["original_height"]),
       alt_text: m["accessibility_caption"],
-      caption: frame_caption
+      caption: frame_caption,
+      duration_ms: duration_ms(m["video_duration"])
     }
   end
 
@@ -279,8 +280,23 @@ defmodule PhoenixKitInstagram.Providers.SocialApi4 do
     end
   end
 
-  defp caption(%{"text" => text}) when is_binary(text), do: text
+  # An empty caption is none: a carousel frame then shows the post's.
+  defp caption(%{"text" => text}) when is_binary(text),
+    do: if(String.trim(text) == "", do: nil, else: text)
+
   defp caption(_), do: nil
+
+  # Instagram gives a video's length in seconds ("video_duration": 14.533).
+  defp duration_ms(s) when is_number(s) and s > 0, do: round(s * 1000)
+
+  defp duration_ms(s) when is_binary(s) do
+    case Float.parse(s) do
+      {f, _} -> duration_ms(f)
+      :error -> nil
+    end
+  end
+
+  defp duration_ms(_), do: nil
 
   defp timestamp(n) when is_integer(n), do: DateTime.from_unix!(n)
 

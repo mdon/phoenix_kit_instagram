@@ -444,14 +444,44 @@ defmodule PhoenixKitInstagram.Accounts do
           %Account{owner_ref: other} when other not in [nil, "", owner_ref] ->
             {:error, {:owner_conflict, other}}
 
-          _ ->
-            with {:ok, account} <- track(handle, owner_ref: owner_ref),
-                 {:ok, account} <- resume_owned(account) do
-              pause_owned(owner_ref, account.uuid)
-              {:ok, account}
+          nil ->
+            # Instagram renamed the owner's account: the host still has the
+            # old name. Keep following the account by its new name.
+            case renamed_from(owner_ref, handle) do
+              %Account{} = account ->
+                with {:ok, account} <- resume_owned(account) do
+                  pause_owned(owner_ref, account.uuid)
+                  {:ok, account}
+                end
+
+              nil ->
+                follow_for(owner_ref, handle)
             end
+
+          _ ->
+            follow_for(owner_ref, handle)
         end
     end
+  end
+
+  defp follow_for(owner_ref, handle) do
+    with {:ok, account} <- track(handle, owner_ref: owner_ref),
+         {:ok, account} <- resume_owned(account) do
+      pause_owned(owner_ref, account.uuid)
+      {:ok, account}
+    end
+  end
+
+  defp renamed_from(owner_ref, handle) do
+    norm = Account.normalize_username(handle)
+
+    repo().one(
+      from(a in Account,
+        where: a.owner_ref == ^owner_ref and ^norm in a.former_usernames,
+        order_by: [desc: a.updated_at],
+        limit: 1
+      )
+    )
   end
 
   defp resume_owned(%Account{status: "paused", paused_by: "owner"} = a),

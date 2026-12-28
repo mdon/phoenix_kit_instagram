@@ -28,7 +28,7 @@ defmodule PhoenixKitInstagram.Migrations do
 
   alias PhoenixKit.Migrations.Postgres.Helpers
 
-  @current_version 5
+  @current_version 6
   @default_prefix "public"
   @version_table "phoenix_kit_instagram_accounts"
 
@@ -418,6 +418,20 @@ defmodule PhoenixKitInstagram.Migrations do
           GROUP BY account_uuid) p
     WHERE p.account_uuid = a.uuid
     """)
+  end
+
+  # V6: the names an account had before Instagram renamed it, so a host still
+  # holding an old handle finds the account it already follows.
+  defp step(6, :up, prefix) do
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      add_if_not_exists(:former_usernames, {:array, :string}, null: false, default: [])
+    end
+  end
+
+  defp step(6, :down, prefix) do
+    alter table(:phoenix_kit_instagram_accounts, prefix: prefix) do
+      remove_if_exists(:former_usernames, {:array, :string})
+    end
   end
 
   defp step(5, :down, prefix) do

@@ -39,6 +39,7 @@ defmodule PhoenixKitInstagram.Schemas.Account do
     field(:backfill_cursors, {:array, :string}, default: [])
     field(:synced_until, :utc_datetime)
     field(:hidden, :boolean, default: false)
+    field(:former_usernames, {:array, :string}, default: [])
 
     timestamps(type: :utc_datetime)
   end
@@ -79,6 +80,7 @@ defmodule PhoenixKitInstagram.Schemas.Account do
     account
     |> cast(attrs, [
       :username,
+      :former_usernames,
       :instagram_id,
       :full_name,
       :is_private,
